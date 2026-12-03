@@ -13,6 +13,7 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
+	"go.viam.com/utils"
 )
 
 var Gripper = resource.NewModel("viam-soleng", "viam-fairino", "gripper")
@@ -169,14 +170,14 @@ func (g *fairinoGripper) activate(ctx context.Context, reset bool) error {
 		if err := g.cmd.actGripper(ctx, gripperIndex, 0); err != nil {
 			return fmt.Errorf("ActGripper reset: %w", err)
 		}
-		if !sleepCtx(ctx, g.activateWait) {
+		if !utils.SelectContextOrWait(ctx, g.activateWait) {
 			return ctx.Err()
 		}
 	}
 	if err := g.cmd.actGripper(ctx, gripperIndex, 1); err != nil {
 		return fmt.Errorf("ActGripper activate: %w", err)
 	}
-	if !sleepCtx(ctx, g.activateWait) {
+	if !utils.SelectContextOrWait(ctx, g.activateWait) {
 		return ctx.Err()
 	}
 	return nil
@@ -246,7 +247,7 @@ func (g *fairinoGripper) waitForGripperSettled(ctx context.Context, after time.T
 		if ok && fr.GripperValid && fr.ReceivedAt.After(after) && fr.GripperMotionDone != gripperMotionMoving {
 			return
 		}
-		if !sleepCtx(ctx, 20*time.Millisecond) {
+		if !utils.SelectContextOrWait(ctx, 20*time.Millisecond) {
 			return
 		}
 	}
