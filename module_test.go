@@ -51,7 +51,7 @@ func TestValidateToolNum(t *testing.T) {
 // live active-tool index from the status feed.
 func TestResolveToolNum(t *testing.T) {
 	explicit := 7
-	s := &viamFairinoFairino{cfg: &Config{ToolNum: &explicit}}
+	s := &fairinoArm{cfg: &Config{ToolNum: &explicit}}
 	got, err := s.resolveToolNum(context.Background())
 	if err != nil {
 		t.Fatalf("explicit tool_num: unexpected error %v", err)
@@ -63,7 +63,7 @@ func TestResolveToolNum(t *testing.T) {
 	sc := newStatusClient("test", statusPort, logging.NewTestLogger(t))
 	sc.frame = statusFrame{ToolNum: 3}
 	sc.have = true
-	s = &viamFairinoFairino{cfg: &Config{}, status: sc}
+	s = &fairinoArm{cfg: &Config{}, status: sc}
 	got, err = s.resolveToolNum(context.Background())
 	if err != nil {
 		t.Fatalf("unset tool_num: unexpected error %v", err)
@@ -74,7 +74,7 @@ func TestResolveToolNum(t *testing.T) {
 }
 
 func TestMoveToJointPositionsOnceRejectsZeroBlendT(t *testing.T) {
-	s := &viamFairinoFairino{}
+	s := &fairinoArm{}
 	positions := make([]referenceframe.Input, 6)
 	if err := s.moveToJointPositionsOnce(context.Background(), positions, 0); err == nil {
 		t.Error("blendT=0: expected an error, got nil")

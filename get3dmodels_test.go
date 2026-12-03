@@ -18,9 +18,9 @@ var wantLinkNames = map[string][]string{
 
 // newTestArm builds a bare arm struct wired with the given model's visual-mesh
 // directory — enough to exercise Get3DModels without a full construction.
-func newTestArm(t *testing.T, model string) *viamFairinoFairino {
+func newTestArm(t *testing.T, model string) *fairinoArm {
 	t.Helper()
-	return &viamFairinoFairino{
+	return &fairinoArm{
 		logger:        logging.NewTestLogger(t),
 		meshVisualDir: modelRegistry[model].meshVisualDir,
 	}

@@ -183,7 +183,7 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 // (zero value) — see that field's doc comment.
 const defaultJointSpeedPercent = 20
 
-type viamFairinoFairino struct {
+type fairinoArm struct {
 	resource.AlwaysRebuild
 
 	name   resource.Name
@@ -318,7 +318,7 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		motionSvc = nil
 	}
 
-	s := &viamFairinoFairino{
+	s := &fairinoArm{
 		name:          name,
 		logger:        logger,
 		cfg:           conf,
@@ -345,13 +345,13 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	return s, nil
 }
 
-func (s *viamFairinoFairino) Name() resource.Name {
+func (s *fairinoArm) Name() resource.Name {
 	return s.name
 }
 
 // latestFrame fetches the latest status frame, blocking briefly if none has
 // arrived yet (typical right after startup).
-func (s *viamFairinoFairino) latestFrame(ctx context.Context) (statusFrame, error) {
+func (s *fairinoArm) latestFrame(ctx context.Context) (statusFrame, error) {
 	fr, ok, _ := s.status.latest()
 	if ok {
 		return fr, nil
@@ -364,7 +364,7 @@ func (s *viamFairinoFairino) latestFrame(ctx context.Context) (statusFrame, erro
 // controller's own live active-tool index from the status feed
 // (fr.ToolNum). See Config.ToolNum's doc comment for why the unset case
 // can't just default to a fixed value like 0.
-func (s *viamFairinoFairino) resolveToolNum(ctx context.Context) (int, error) {
+func (s *fairinoArm) resolveToolNum(ctx context.Context) (int, error) {
 	if s.cfg.ToolNum != nil {
 		return *s.cfg.ToolNum, nil
 	}
@@ -376,7 +376,7 @@ func (s *viamFairinoFairino) resolveToolNum(ctx context.Context) (int, error) {
 }
 
 // JointPositions returns the current joint positions of the arm.
-func (s *viamFairinoFairino) JointPositions(ctx context.Context, extra map[string]interface{}) ([]referenceframe.Input, error) {
+func (s *fairinoArm) JointPositions(ctx context.Context, extra map[string]interface{}) ([]referenceframe.Input, error) {
 	fr, err := s.latestFrame(ctx)
 	if err != nil {
 		return nil, err
@@ -388,7 +388,7 @@ func (s *viamFairinoFairino) JointPositions(ctx context.Context, extra map[strin
 	return out, nil
 }
 
-func (s *viamFairinoFairino) CurrentInputs(ctx context.Context) ([]referenceframe.Input, error) {
+func (s *fairinoArm) CurrentInputs(ctx context.Context) ([]referenceframe.Input, error) {
 	return s.JointPositions(ctx, nil)
 }
 
@@ -398,7 +398,7 @@ func (s *viamFairinoFairino) CurrentInputs(ctx context.Context) ([]referencefram
 // completion, not pendant/drag-mode motion. If hardware testing shows drag
 // moves reported as done, fold in program_state == running and/or joint-delta
 // detection. See PLAN.md, Risks #3.
-func (s *viamFairinoFairino) IsMoving(ctx context.Context) (bool, error) {
+func (s *fairinoArm) IsMoving(ctx context.Context) (bool, error) {
 	fr, ok, err := s.status.latest()
 	if !ok {
 		if err == nil {
@@ -413,7 +413,7 @@ func (s *viamFairinoFairino) IsMoving(ctx context.Context) (bool, error) {
 // summary while the status stream is live, or the connection error when it
 // is down (which surfaces the resource as unhealthy in the machine status
 // API rather than only failing lazily on use).
-func (s *viamFairinoFairino) Status(ctx context.Context) (map[string]interface{}, error) {
+func (s *fairinoArm) Status(ctx context.Context) (map[string]interface{}, error) {
 	fr, ok, err := s.status.latest()
 	if !ok {
 		if err == nil {
@@ -441,7 +441,7 @@ func (s *viamFairinoFairino) Status(ctx context.Context) (map[string]interface{}
 //	{"command": "rotate_around_edge", "degrees": <float>, "axis": "x"|"y"|"z" (optional, default "x"), "speed": <float> (optional, default 100)}
 //	  → rotates the TCP in place around the currently-active tool frame's
 //	    origin; see rotateAroundEdge's doc comment.
-func (s *viamFairinoFairino) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	command, _ := cmd["command"].(string)
 	switch command {
 	case "status":
@@ -569,7 +569,7 @@ const (
 // single blocking MoveJ() (manual §2.1). See moveToJointPositionsOnce for
 // the actual mechanics — this just wraps it with this module's own
 // single-operation bookkeeping, since it's a standalone public entry point.
-func (s *viamFairinoFairino) MoveToJointPositions(ctx context.Context, positions []referenceframe.Input, extra map[string]interface{}) error {
+func (s *fairinoArm) MoveToJointPositions(ctx context.Context, positions []referenceframe.Input, extra map[string]interface{}) error {
 	ctx, done := s.opMgr.New(ctx)
 	defer done()
 	return s.moveToJointPositionsOnce(ctx, positions, blendTBlocking)
@@ -601,7 +601,7 @@ const blendTBlocking = -1
 // controller's own motion queue blends between them. blendT == 0 is rejected: a
 // 0ms blend is indistinguishable from a full stop, so it's never a meaningful
 // value to send.
-func (s *viamFairinoFairino) moveToJointPositionsOnce(ctx context.Context, positions []referenceframe.Input, blendT float64) error {
+func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []referenceframe.Input, blendT float64) error {
 	if blendT == 0 {
 		return errors.New("moveToJointPositionsOnce: blendT must not be 0 (0ms blend is no different from a full stop)")
 	}
@@ -670,7 +670,7 @@ func (s *viamFairinoFairino) moveToJointPositionsOnce(ctx context.Context, posit
 // e-stops or latches a fault mid-move. On ctx cancellation it issues STOP
 // on a fresh short-lived context before returning ctx.Err(), same shape as
 // viam-dobot's waitForMotionCompleteLocked.
-func (s *viamFairinoFairino) waitForMotionComplete(ctx context.Context, targetDeg [6]float64) error {
+func (s *fairinoArm) waitForMotionComplete(ctx context.Context, targetDeg [6]float64) error {
 	// Per-poll-tick Debug logging of the MotionDone/JointDegs transitions.
 	pollStart := time.Now()
 	s.logger.Debugw("waitForMotionComplete: entering start-grace phase", "grace", motionStartGrace)
@@ -774,7 +774,7 @@ const cartesianMotionDoneTimeout = 5 * time.Second
 // already range-checks it). Returns tcp_pose_before/after (from the status
 // feed) for the same before/after drift visibility the original script
 // printed.
-func (s *viamFairinoFairino) rotateAroundEdge(ctx context.Context, axis string, degrees, speedPercent float64) (map[string]interface{}, error) {
+func (s *fairinoArm) rotateAroundEdge(ctx context.Context, axis string, degrees, speedPercent float64) (map[string]interface{}, error) {
 	before, err := s.latestFrame(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("reading current state: %w", err)
@@ -859,7 +859,7 @@ func (s *viamFairinoFairino) rotateAroundEdge(ctx context.Context, axis string, 
 // doesn't apply here. On timeout, this logs a warning and returns nil (not
 // an error) — matching the original script, which trusted MoveL's own
 // blocking ack and only printed a warning on a motion-done timeout.
-func (s *viamFairinoFairino) waitForCartesianMotionDone(ctx context.Context) error {
+func (s *fairinoArm) waitForCartesianMotionDone(ctx context.Context) error {
 	deadline := time.Now().Add(cartesianMotionDoneTimeout)
 	for {
 		fr, ok, _ := s.status.latest()
@@ -911,7 +911,7 @@ func orDefaultInt(v, def int) int {
 	return v
 }
 
-func (s *viamFairinoFairino) Close(context.Context) error {
+func (s *fairinoArm) Close(context.Context) error {
 	releaseStatusClient(s.host, statusPort)
 	releaseCommandClient(s.host, commandPort)
 	s.cancelFunc()
@@ -936,7 +936,7 @@ var errPhase2 = errors.New("not implemented yet; motion via the command port is 
 // pose, tl_cur_pos, vs. compute via FK — and tl_cur_pos's Euler convention,
 // which was never confirmed against spatialmath's) is still open. See
 // PLAN.md Step 9.
-func (s *viamFairinoFairino) EndPosition(ctx context.Context, extra map[string]interface{}) (spatialmath.Pose, error) {
+func (s *fairinoArm) EndPosition(ctx context.Context, extra map[string]interface{}) (spatialmath.Pose, error) {
 	inputs, err := s.CurrentInputs(ctx)
 	if err != nil {
 		return nil, err
@@ -967,7 +967,7 @@ func (s *viamFairinoFairino) EndPosition(ctx context.Context, extra map[string]i
 // directly — that's what the builtin motion service's plan executor
 // actually calls (framesystem.InputEnabled), so GoToInputs can't be left
 // stubbed once this depends on a motion service.
-func (s *viamFairinoFairino) MoveToPosition(ctx context.Context, pose spatialmath.Pose, extra map[string]interface{}) error {
+func (s *fairinoArm) MoveToPosition(ctx context.Context, pose spatialmath.Pose, extra map[string]interface{}) error {
 	if s.motion == nil {
 		return errors.New("fairino cannot do MoveToPosition without a motion service available (see MoveToPosition's doc comment)")
 	}
@@ -996,7 +996,7 @@ func (s *viamFairinoFairino) MoveToPosition(ctx context.Context, pose spatialmat
 // final target. Applies equally to GoToInputs/MoveToPosition's IK-planned
 // trajectories, since they delegate here too — see the README for the
 // resulting "cut corner" caveat.
-func (s *viamFairinoFairino) MoveThroughJointPositions(ctx context.Context, positions [][]referenceframe.Input, options *arm.MoveOptions, extra map[string]interface{}) error {
+func (s *fairinoArm) MoveThroughJointPositions(ctx context.Context, positions [][]referenceframe.Input, options *arm.MoveOptions, extra map[string]interface{}) error {
 	for i, goal := range positions {
 		// The last waypoint always blocks; intermediate waypoints blend when
 		// Config.BlendTimeMs is set, otherwise they block too.
@@ -1017,15 +1017,15 @@ func (s *viamFairinoFairino) MoveThroughJointPositions(ctx context.Context, posi
 // (framesystem.InputEnabled) to drive a MoveToPosition plan, so this
 // couldn't stay stubbed once MoveToPosition depends on a motion service.
 // Mirrors viam-ufactory-xarm's GoToInputs exactly (arm/xarm.go).
-func (s *viamFairinoFairino) GoToInputs(ctx context.Context, inputSteps ...[]referenceframe.Input) error {
+func (s *fairinoArm) GoToInputs(ctx context.Context, inputSteps ...[]referenceframe.Input) error {
 	return s.MoveThroughJointPositions(ctx, inputSteps, nil, nil)
 }
 
-func (s *viamFairinoFairino) Stop(ctx context.Context, extra map[string]interface{}) error {
+func (s *fairinoArm) Stop(ctx context.Context, extra map[string]interface{}) error {
 	return errPhase2
 }
 
-func (s *viamFairinoFairino) MoveThroughJointPositionsStreamed(
+func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 	ctx context.Context,
 	batches <-chan []arm.TrajectoryPoint,
 	responses chan<- arm.Response,
@@ -1034,22 +1034,22 @@ func (s *viamFairinoFairino) MoveThroughJointPositionsStreamed(
 	return rdkgrpc.UnimplementedError
 }
 
-func (s *viamFairinoFairino) Properties(ctx context.Context, extra map[string]interface{}) (arm.Properties, error) {
+func (s *fairinoArm) Properties(ctx context.Context, extra map[string]interface{}) (arm.Properties, error) {
 	return arm.Properties{SupportCartesianCommands: true}, nil
 }
 
-func (s *viamFairinoFairino) SetManualMode(ctx context.Context, manualMode bool, enabledFor time.Duration, extra map[string]interface{}) error {
+func (s *fairinoArm) SetManualMode(ctx context.Context, manualMode bool, enabledFor time.Duration, extra map[string]interface{}) error {
 	return rdkgrpc.UnimplementedError
 }
 
-func (s *viamFairinoFairino) ManualMode(ctx context.Context, extra map[string]interface{}) (bool, error) {
+func (s *fairinoArm) ManualMode(ctx context.Context, extra map[string]interface{}) (bool, error) {
 	return false, rdkgrpc.UnimplementedError
 }
 
 // Kinematics returns the selected model's kinematic model, built once at
 // construction time (kinematics.go's makeModelFrame) from the model's embedded
 // JSON (or on-disk URDF if Config.UseURDF is set).
-func (s *viamFairinoFairino) Kinematics(ctx context.Context) (referenceframe.Model, error) {
+func (s *fairinoArm) Kinematics(ctx context.Context) (referenceframe.Model, error) {
 	return s.model, nil
 }
 
@@ -1063,7 +1063,7 @@ func (s *viamFairinoFairino) Kinematics(ctx context.Context) (referenceframe.Mod
 // viewer's getGeometries call outright (goply panic: "Invalid ply file"),
 // confirmed via TestGeometryProtoRoundTrip. Non-mesh geometries (box,
 // sphere, capsule) aren't affected and pass through unchanged.
-func (s *viamFairinoFairino) Geometries(ctx context.Context, extra map[string]interface{}) ([]spatialmath.Geometry, error) {
+func (s *fairinoArm) Geometries(ctx context.Context, extra map[string]interface{}) ([]spatialmath.Geometry, error) {
 	inputs, err := s.CurrentInputs(ctx)
 	if err != nil {
 		return nil, err
@@ -1121,7 +1121,7 @@ func rebuildMeshForPLYBug(g spatialmath.Geometry) spatialmath.Geometry {
 //
 // Results are cached on the struct after the first successful build; the
 // returned map is a shallow copy so callers can't mutate the cache.
-func (s *viamFairinoFairino) Get3DModels(ctx context.Context, extra map[string]interface{}) (map[string]*commonpb.Mesh, error) {
+func (s *fairinoArm) Get3DModels(ctx context.Context, extra map[string]interface{}) (map[string]*commonpb.Mesh, error) {
 	root := os.Getenv("VIAM_MODULE_ROOT")
 	if root == "" {
 		s.logger.Warn("Get3DModels: VIAM_MODULE_ROOT is not set; returning empty mesh map")
