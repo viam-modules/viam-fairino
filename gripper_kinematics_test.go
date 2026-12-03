@@ -2,6 +2,7 @@ package viamfairino
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -67,7 +68,7 @@ func TestGripperFingersMove(t *testing.T) {
 
 	moved := false
 	for i := range cg {
-		if !strings_HasSuffix(cg[i].Label(), "finger") {
+		if !strings.HasSuffix(cg[i].Label(), "finger") {
 			continue
 		}
 		dy := math.Abs(og[i].Pose().Point().Y - cg[i].Pose().Point().Y)
@@ -78,8 +79,4 @@ func TestGripperFingersMove(t *testing.T) {
 	if !moved {
 		t.Error("no finger geometry moved by half-stroke between closed and open")
 	}
-}
-
-func strings_HasSuffix(s, suffix string) bool {
-	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }

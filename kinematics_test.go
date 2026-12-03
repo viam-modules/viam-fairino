@@ -1,15 +1,16 @@
 package viamfairino
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"testing"
 
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/spatialmath"
 )
 
-// Must cover every model in modelRegistry.
-var testModels = []string{ModelFR5, ModelFR5WML, ModelFR20}
+var testModels = slices.Sorted(maps.Keys(modelRegistry))
 
 func buildBothModels(t *testing.T, model string) (referenceframe.Model, referenceframe.Model) {
 	t.Helper()
