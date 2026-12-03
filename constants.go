@@ -1,15 +1,4 @@
-// Wire-format definitions for the Fairino controller's status feedback port
-// (TCP 8083), per "Robot 8083 Port Status Feedback User Manual" V3.9.7. The
-// bottom of the file also has the command port (TCP 8080) constants and
-// error table, per "Collaborative Robot Controller Communication Command
-// Protocol User Manual" V3.9.7 — command.go is to that section what
-// status.go is to the rest of this file.
-//
-// The controller pushes one frame per period (default 100 ms,
-// configurable 8–100 ms). Frame layout (manual Table 2-1, little-endian):
-//
-//	| Frame Header | Frame Count | Data Length | Data Content | Sum Check |
-//	|  0x5A5A u16  |   CNT u8    |   LEN u16   |  LEN bytes   | CHKSUM u16 |
+// Status port (8083) per "Robot 8083 Port Status Feedback User Manual" V3.9.7.
 
 package viamfairino
 
@@ -27,12 +16,12 @@ const (
 	commandPort = 8080
 )
 
-// Frame framing constants (manual Table 2-1).
+// Status frame layout, manual Table 2-1.
 const (
 	frameHeaderByte  = 0x5A
-	frameHeaderLen   = 2 // 0x5A5A
-	frameCountLen    = 1 // rolling counter 0–255
-	frameDataLenLen  = 2 // payload length, uint16
+	frameHeaderLen   = 2
+	frameCountLen    = 1
+	frameDataLenLen  = 2
 	frameOverheadLen = frameHeaderLen + frameCountLen + frameDataLenLen
 	frameChecksumLen = 2
 
@@ -40,14 +29,14 @@ const (
 	maxFrameDataLen = 4096
 )
 
-// Payload offsets in bytes (manual Table 2-2, packed little-endian)
+// Status payload offsets, manual Table 2-2.
 const (
 	offProgramState  = 0   // uint8
-	offErrorCode     = 1   // uint8, fault table below
+	offErrorCode     = 1   // uint8
 	offRobotMode     = 2   // uint8
 	offJointPos      = 3   // float64[6], degrees
 	offTCPPose       = 51  // float64[6], x,y,z mm + a,b,c deg
-	offToolNum       = 99  // int32, active tool frame index
+	offToolNum       = 99  // int32
 	offJointTorque   = 103 // float64[6], N·m
 	offProgramName   = 151 // char[20], NUL-padded
 	offProgTotalLine = 171 // uint8
@@ -63,33 +52,12 @@ const (
 	offEmergencyStop = 228 // uint8, 1 = e-stopped
 	offMotionDone    = 229 // int32, 1 = in place, 0 = not in place
 
-	// minStatusPayloadLen is the end of the field set above; shorter payloads
-	// are rejected.
 	minStatusPayloadLen = offMotionDone + 4
 )
 
-// Gripper payload offsets (manual Table 2-2 rows 41 and 56-63). These are the
-// realtime source for everything the gripper component reads back: the
-// controller publishes gripper state here, not over the command port, which is
-// why chapter 7's command set has no GetGripperMotionDone.
-//
-// The offsets are derived by walking Table 2-2's byte counts from row 41
-// (which starts right after robot_motion_done's int32):
-//
-//	41 gripper_motion_done  1 @233   50 exaxis_active_flag     1 @376
-//	42 servo_id             1 @234   51 exaxis_motion_status   1 @377
-//	43 servo_errcode        4 @235   52 cl_analog_input[2]     4 @378
-//	44 servo_state          4 @239   53 tl_analog_input        2 @382
-//	45 servo_actual_pos     8 @243   54 cl_analog_output[2]    4 @384
-//	46 servo_actual_speed   4 @251   55 tl_analog_output       2 @388
-//	47 servo_actual_torque  4 @255   56 gripper_fault_id       1 @390
-//	48 exaxis_out_slimit    1 @259   57 gripper_fault          2 @391
-//	49 exaxis_status[4]   116 @260   58 gripper_active         2 @393
-//	                                 59 gripper_position       1 @395
-//
-// Row 49's 116 bytes is 4 axes x the 29-byte Table 2-3 struct (8+8+4+9x1).
+// Table 2-2 rows 41, 56-63; offsets summed from its byte counts (row 49 = 4 x 29-byte Table 2-3 struct).
 const (
-	offGripperMotionDone = 233 // uint8, see gripperMotionDone* below
+	offGripperMotionDone = 233 // uint8
 	offGripperFaultID    = 390 // uint8, index of the faulted gripper
 	offGripperFault      = 391 // uint16
 	offGripperActive     = 393 // uint16, 0 = not activated
@@ -99,22 +67,15 @@ const (
 	offGripperTemp       = 398 // int32
 	offGripperVoltage    = 402 // int32
 
-	// minGripperPayloadLen is the end of the gripper field set. Frames shorter
-	// than this (older firmware, or a truncated table) still parse — the
-	// gripper fields are just marked invalid, so the arm keeps working.
 	minGripperPayloadLen = offGripperVoltage + 4
 )
 
-// gripper_motion_done values for DH/Dahuan grippers (Table 2-2 row 41). Each
-// vendor encodes this field differently; the AG-105-145 this module was brought
-// up against is a DH, and the DH column is the one implemented here. Robotiq
-// and Huiling/Tianji use different encodings — revisit if another vendor is
-// configured.
+// DH-gripper encoding of gripper_motion_done (Table 2-2 row 41); Robotiq and Huiling encode it differently.
 const (
-	gripperMotionMoving  = 0 // movement not completed
-	gripperMotionStopped = 1 // stopped, object NOT clamped
-	gripperMotionClamped = 2 // stopped, object clamped
-	gripperMotionDropped = 3 // object was clamped and then dropped
+	gripperMotionMoving  = 0
+	gripperMotionStopped = 1 // stopped, object not clamped
+	gripperMotionClamped = 2
+	gripperMotionDropped = 3
 )
 
 // program_state values (Table 2-2 row 1).
@@ -161,9 +122,7 @@ var faultCodeNames = map[uint8]string{
 	12: "joint configuration warning",
 }
 
-// warningCodes are error_code values the controller raises without stopping
-// motion. waitForMotionComplete doesn't fail a move on these; a move that
-// reaches its target despite one still succeeds.
+// error_code values the controller raises without stopping motion.
 var warningCodes = map[uint8]bool{
 	12: true, // joint configuration warning
 }
@@ -191,45 +150,35 @@ func faultCodeString(v uint8) string {
 	return fmt.Sprintf("unknown fault code %d", v)
 }
 
-// statusFrame is a decoded snapshot of one status payload. Values keep the
-// controller's native units (degrees, millimeters, N·m); module.go converts
-// to radians/SI at the arm.Arm boundary.
 type statusFrame struct {
 	ProgramState  uint8
 	ErrorCode     uint8
 	RobotMode     uint8
-	JointDegs     [6]float64 // jt_cur_pos, degrees
-	TCPPose       [6]float64 // tl_cur_pos, x,y,z mm + a,b,c deg
+	JointDegs     [6]float64
+	TCPPose       [6]float64 // x,y,z mm + a,b,c deg
 	ToolNum       int32
-	JointTorques  [6]float64 // jt_cur_tor, N·m
+	JointTorques  [6]float64 // N·m
 	ProgramName   string
 	EmergencyStop bool
-	MotionDone    bool // robot_motion_done == 1 ("in place")
+	MotionDone    bool
 
-	// Gripper fields (Table 2-2 rows 41, 56-63). GripperValid is false when the
-	// payload was too short to contain them, in which case they are all zero
-	// and callers must not read them as real state.
 	GripperValid      bool
-	GripperMotionDone uint8 // see gripperMotion* constants (DH encoding)
+	GripperMotionDone uint8 // gripperMotion* (DH encoding)
 	GripperFaultID    uint8
 	GripperFault      uint16
-	GripperActive     uint16 // 0 = not activated
-	GripperPosition   uint8  // 0-100%
+	GripperActive     uint16
+	GripperPosition   uint8 // 0-100%
 	GripperSpeed      int8
 	GripperCurrent    int8
 	GripperTemp       int32
 	GripperVoltage    int32
 
-	// RawPayload is a copy of the full payload so the DoCommand status dump
-	// can decode fields the hot path doesn't, without re-reading the wire.
 	RawPayload []byte
 
 	FrameCount uint8
 	ReceivedAt time.Time
 }
 
-// parseStatus decodes the Phase 1 field set from a verified frame payload.
-// Returns false if the payload is too short to contain those fields.
 func parseStatus(payload []byte, frameCount uint8) (statusFrame, bool) {
 	if len(payload) < minStatusPayloadLen {
 		return statusFrame{}, false
@@ -278,7 +227,6 @@ func readU16(buf []byte, off int) uint16 {
 	return binary.LittleEndian.Uint16(buf[off : off+2])
 }
 
-// readCString returns the bytes up to the first NUL as a string.
 func readCString(buf []byte) string {
 	if i := bytes.IndexByte(buf, 0); i >= 0 {
 		buf = buf[:i]
@@ -286,35 +234,24 @@ func readCString(buf []byte) string {
 	return string(buf)
 }
 
-// ---------------------------------------------------------------------------
-// Command port (TCP 8080) wire-format definitions, per "Collaborative Robot
-// Controller Communication Command Protocol User Manual" V3.9.7. I/O and
-// frame encode/decode live in command.go; this section is the readable
-// single source of truth for the constants that file uses, mirroring how
-// the status-port constants above relate to status.go.
-// ---------------------------------------------------------------------------
+// Command port (8080) per "Collaborative Robot Controller Communication Command Protocol User Manual" V3.9.7.
 
-// Frame markers (manual Table 1-1-1). Unlike the status port's binary
-// 0x5A5A header, these are literal ASCII text.
+// Command frame markers, manual Table 1-1-1.
 const (
 	cmdFrameStart = "/f/b"
 	cmdFrameEnd   = "/b/f"
 	cmdFieldSep   = "III"
 )
 
-// Command numbers (CMD_ID) this module sends.
 const (
 	cmdIDMoveJ         = 201 // manual §2.1, Table 2-1
 	cmdIDMoveL         = 203 // manual §2.3, Table 2-6
 	cmdIDStop          = 102 // manual §2.35, Table 2-48
 	cmdIDGetForwardKin = 377 // manual §6.3.24, Table 6-3-24
 
-	// Tool-coordinate-frame commands used by rotateAroundEdge (MoveL with a
-	// tool-frame rotational offset, manual Table 2-6's offset_flag=2).
 	cmdIDSetToolCoord       = 316  // manual §5.3.1, Table 5-3-1
 	cmdIDGetToolCoordWithID = 1261 // manual §6.2.7, Table 6-2-7
 
-	// Gripper commands, manual chapter 7.1 ("Robot peripheral instructions").
 	cmdIDSetGripperConfig = 226 // §7.1.1, Table 7-1-1
 	cmdIDActGripper       = 227 // §7.1.3, Table 7-1-3
 	cmdIDMoveGripper      = 228 // §7.1.4, Table 7-1-4
@@ -322,48 +259,19 @@ const (
 
 	cmdIDGetRobotErrorCode = 1163 // §6.3.16, Table 6-3-16
 
-	// cmdIDGetSoftwareVersion sends "GetSoftwareVersion()"; the response DATA
-	// is "<robotModel>,<webVersion>,<controllerVersion>" (verified against an
-	// FR5 on real hardware: "FR5-V1-002(V6.0),v3.9.4,V3.9.22-QX"). robotModel
-	// drives model auto-detection (kinematics.go's modelFromRobotModel). Same
-	// CMD_ID the vendor SDK uses over this port — see fairino-python-sdk
-	// testUDP1.py's raw "/f/b...905...GetSoftwareVersion()...".
+	// CMD_ID from the vendor SDK's raw frame in fairino-python-sdk testUDP1.py.
 	cmdIDGetSoftwareVersion = 905
 
-	// cmdIDScriptError is NOT documented anywhere in the manual — found on
-	// real hardware. When a command handler fails, the controller's response
-	// frame doesn't echo the request's CMD_ID; it comes back as this CMD_ID
-	// instead, with DATA holding a Lua traceback of the form
-	// `[string "<the command text we sent>"]:1: robot errcode:<N>` (<N> is a
-	// normal Table 10-1 code — e.g. sending MoveJ() with a desc_pos that
-	// doesn't correspond to the joint target came back errcode 154, "the
-	// joint command point is incorrect"). This strongly suggests the
-	// controller runs incoming commands through a Lua interpreter rather
-	// than a hand-rolled parser, and 500 is its generic "script execution
-	// error" response — not specific to MoveJ. See scriptErrorFromData in
-	// command.go, which extracts the embedded errcode.
+	// Undocumented, seen on hardware: a failed command is answered with this CMD_ID instead of its own,
+	// with DATA like `[string "<command>"]:1: robot errcode:<N>` (N from Table 10-1).
 	cmdIDScriptError = 500
 
-	// cmdIDDragTeachSwitch is NOT documented anywhere in the manual either —
-	// found by sniffing the WebApp UI's own HTTPS traffic while toggling its
-	// "draggable" switch: it POSTs
-	// {"cmd": 333, "data": {"content": "DragTeachSwitch(1)"}}, which is
-	// structurally identical to this module's own ASCII frames (a numeric
-	// command ID paired with a literal function-call string). Confirmed
-	// against a live (simulated) controller: sending CMD_ID 333 with DATA
-	// "DragTeachSwitch(1)"/"DragTeachSwitch(0)" over this same TCP port flips
-	// robot_mode/program_state to "drag" on the status port exactly like the
-	// UI toggle does, with no other prerequisite — unlike the manual's own
-	// SetDragMode3Param (§7.2.31), whose own description says "drag teaching
-	// function" but which demands a joint-torque-sensor calibration this
-	// robot doesn't have (errcode 197) and never actually flips robot_mode.
+	// Undocumented; taken from the WebApp's own traffic. The manual's SetDragMode3Param (§7.2.31)
+	// needs joint-torque-sensor calibration (errcode 197) and never switches robot_mode to drag.
 	cmdIDDragTeachSwitch = 333
 )
 
-// cmdErrorNames is the full controller error-code table from manual chapter
-// 10 ("Robot instruction interface error code", Table 10-1). Codes not
-// listed there (gaps in the manual's own numbering, e.g. 1-2, 53-58, 65,
-// 71-72, ...) fall through to cmdErrorString's "unknown error code N".
+// Manual Table 10-1; gaps in the numbering are the manual's own.
 var cmdErrorNames = map[int]string{
 	0:   "success",
 	3:   "the number of parameters is abnormal",
@@ -529,9 +437,6 @@ var cmdErrorNames = map[int]string{
 	201: "swinging configuration file check failed",
 	202: "interference configuration file check failed",
 	203: "end 485 communication error",
-	// 204: MoveJ sent while the controller's motion queue is full (e.g.
-	// waypoints sent faster than it can drain). Surfaces as a normal MoveJ
-	// error; no retry/backoff is implemented for it.
 	204: "the instruction queue is full; check the instruction sending frequency",
 	205: "the endpoint protocol is configured; close it first",
 	206: "the adapted devices are configured; clear the current adapted devices first",

@@ -1,5 +1,4 @@
-// Bring-up harness: connects to the controller's status port and prints the
-// decoded status once per second, mirroring fairino_test/test.py. Usage:
+// Bring-up harness that prints the controller's decoded status once per second.
 //
 //	go run ./cmd/cli [host]
 //

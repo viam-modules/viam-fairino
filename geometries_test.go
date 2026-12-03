@@ -9,22 +9,7 @@ import (
 	"go.viam.com/rdk/spatialmath"
 )
 
-// TestGeometryProtoRoundTrip documents and guards against a real RDK bug
-// (not our data): a mesh loaded from STL has its rawBytes field populated
-// with the *original* STL bytes; Mesh.ensurePLYBytes only regenerates real
-// PLY when rawBytes is nil, so it returns those raw STL bytes unchanged —
-// and Mesh.ToProtobuf unconditionally labels whatever ensurePLYBytes
-// returns as ContentType "ply" regardless. Result: GetGeometries sends raw
-// binary STL data mislabeled as PLY, which goply (RDK's PLY reader) can't
-// parse — panics "Invalid ply file" trying to read the STL header as PLY's
-// magic string. This broke the app's 3D scene viewer's getGeometries call
-// outright on real hardware.
-//
-// module.go's Geometries() works around this via rebuildMeshForPLYBug. This
-// test proves both halves: the raw model geometry still exhibits the bug
-// (so this test would catch it disappearing silently, e.g. if RDK fixes it
-// upstream and the workaround becomes dead code worth removing), and that
-// s.Geometries()'s actual output (post-workaround) round-trips cleanly.
+// RDK bug: Mesh.ToProtobuf sends an STL-loaded mesh's raw STL bytes labeled as PLY, which goply can't parse.
 func TestGeometryProtoRoundTrip(t *testing.T) {
 	t.Setenv("VIAM_MODULE_ROOT", ".")
 	model, err := makeModelFrame("fairino", ModelFR5WML, true, nil)
@@ -76,10 +61,7 @@ type plyInfo struct {
 	declaredVerts, declaredFaces, dataLines, headerLines, maxLineLen int
 }
 
-// inspectPLY does a lightweight, independent sanity check of an ASCII PLY
-// buffer's header-declared element counts against the number of data lines
-// actually present, and reports the longest line — all without going
-// through goply itself, since goply's own parser is what's under test here.
+// Parses by hand because goply's own parser is what's under test.
 func inspectPLY(data []byte) plyInfo {
 	var info plyInfo
 	lines := strings.Split(string(data), "\n")

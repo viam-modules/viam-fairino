@@ -26,9 +26,6 @@ func TestValidateBlendTimeMs(t *testing.T) {
 	}
 }
 
-// A nil ToolNum (the "unset" sentinel, see Config.ToolNum's doc comment)
-// must pass validation untouched — only an explicitly-set out-of-range value
-// is an error.
 func TestValidateToolNum(t *testing.T) {
 	if _, _, err := (&Config{}).Validate("path"); err != nil {
 		t.Errorf("unset tool_num: expected no error, got %v", err)
@@ -45,10 +42,7 @@ func TestValidateToolNum(t *testing.T) {
 	}
 }
 
-// resolveToolNum must prefer an explicitly-set Config.ToolNum without
-// touching the status feed at all (so it works even with no status client
-// configured, as in this test), and otherwise fall back to the controller's
-// live active-tool index from the status feed.
+// The explicit case has no status client, so it proves an explicit ToolNum never reads the status feed.
 func TestResolveToolNum(t *testing.T) {
 	explicit := 7
 	s := &fairinoArm{cfg: &Config{ToolNum: &explicit}}

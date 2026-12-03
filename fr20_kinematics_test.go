@@ -11,8 +11,7 @@ import (
 	rdkutils "go.viam.com/rdk/utils"
 )
 
-// fr20PublishedDH is FAIRINO's published FR20 DH table (User Manual 3.9.4,
-// Table 2.4-9) as an RDK DH model: a/d in mm, alpha in degrees.
+// FAIRINO's published FR20 DH table (User Manual 3.9.4, Table 2.4-9).
 const fr20PublishedDH = `{
   "name": "fr20_dh",
   "kinematic_param_type": "DH",
@@ -31,10 +30,7 @@ type fr20ControllerSample struct {
 	pose      [6]float64
 }
 
-// fr20ControllerSamples are joint positions (deg) and the pose (x,y,z mm,
-// rx,ry,rz deg) the sanding cell's FR20 (controller V3.9.33-QX, tool 0)
-// reported for them, captured read-only: the first from tl_cur_pos at rest,
-// the rest from GetForwardKin (computation only).
+// Captured from the sanding cell's FR20 (V3.9.33-QX, tool 0): first from tl_cur_pos, rest from GetForwardKin.
 var fr20ControllerSamples = []fr20ControllerSample{
 	{[]float64{-103.0015, 4.9963, -159.0024, -120.1088, 0.0161, 0}, [6]float64{-228.9392, 273.0542, 432.0015, 90.2238, -85.8850, -103.2259}},
 	{[]float64{0, -90, 0, -90, 0, 0}, [6]float64{0, -284.5009, 2069.5740, -90, 0, 180}},
@@ -47,15 +43,12 @@ var fr20ControllerSamples = []fr20ControllerSample{
 	{[]float64{-170, -10, -150, 60, -170, -170}, [6]float64{435.8021, 125.8977, 637.3351, 116.7402, 67.6621, 36.7402}},
 }
 
-// poseError returns the translation (mm) and rotation (deg) between two poses.
 func poseError(want, got spatialmath.Pose) (float64, float64) {
 	delta := spatialmath.PoseBetween(want, got)
 	return delta.Point().Norm(), rdkutils.RadToDeg(math.Abs(delta.Orientation().AxisAngles().Theta))
 }
 
-// TestFR20MatchesPublishedDH checks both FR20 model sources, flange included,
-// against the published DH table. The tolerance covers the vendor URDF's
-// rounding (d4 = 166.01 mm, alpha = 1.5708 rad).
+// Tolerance covers the vendor URDF's rounding (d4 = 166.01 mm, alpha = 1.5708 rad).
 func TestFR20MatchesPublishedDH(t *testing.T) {
 	dh, err := referenceframe.UnmarshalModelJSON([]byte(fr20PublishedDH), "fr20_dh")
 	if err != nil {
@@ -81,12 +74,8 @@ func TestFR20MatchesPublishedDH(t *testing.T) {
 	}
 }
 
-// TestFR20MatchesController checks the FR20 model against poses the real
-// controller reported, pinning what the DH table alone can't: base frame
-// alignment, the 120 mm flange frame, and tl_cur_pos's rx,ry,rz being
-// spatialmath.EulerAngles. The 2.5 mm tolerance covers the controller's
-// calibrated DH lengths (fitted: a3 -716.52, d4 165.50, d6 119.00 mm), which
-// differ slightly from the published values this module ships.
+// Pins what the DH table can't: base alignment, the flange frame, and tl_cur_pos's rx,ry,rz being EulerAngles.
+// 2.5 mm covers the controller's calibrated DH (fitted a3 -716.52, d4 165.50, d6 119.00 mm).
 func TestFR20MatchesController(t *testing.T) {
 	jsonModel, _ := buildBothModels(t, ModelFR20)
 
@@ -109,7 +98,7 @@ func TestFR20MatchesController(t *testing.T) {
 	}
 }
 
-// The vendor CAD keeps these links ~21 mm apart here; the old 10%-decimated meshes reported a collision.
+// The vendor CAD keeps these links ~21 mm apart here; decimated meshes falsely collide.
 func TestFR20ForearmClearsWrist2(t *testing.T) {
 	jsonModel, urdfModel := buildBothModels(t, ModelFR20)
 	inputs := []referenceframe.Input{-1.68, -2.03, -0.62, -3.86, -1.22, -1.49}
