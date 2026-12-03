@@ -152,10 +152,15 @@ func newMotionTestArm(t *testing.T, f *fakeCommandPort, fr statusFrame, cfg Conf
 	cfg.ToolNum = &toolNum
 	cmd := newCommandClient("127.0.0.1", f.port(), logger)
 	t.Cleanup(func() { _ = cmd.close() })
+	model, err := makeModelFrame("test", ModelFR20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &fairinoArm{
 		name:         arm.Named("test"),
 		logger:       logger,
 		cfg:          &cfg,
+		model:        model,
 		status:       sc,
 		cmd:          cmd,
 		opMgr:        operation.NewSingleOperationManager(),
