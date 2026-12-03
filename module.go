@@ -422,10 +422,7 @@ func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []r
 	moveStart := time.Now()
 	s.logger.Debugw("moveToJointPositionsOnce: called", "positions_rad", positions)
 
-	var targetDeg [6]float64
-	for i := 0; i < 6; i++ {
-		targetDeg[i] = rdkutils.RadToDeg(positions[i])
-	}
+	targetDeg := inputsToDeg(positions)
 	s.logger.Debugw("moveToJointPositionsOnce: target", "target_deg", targetDeg)
 
 	// The controller validates desc_pos against the joint target, so it must be the real FK pose.
@@ -512,11 +509,8 @@ completed:
 		s.logger.Debugw("waitForMotionComplete: completion poll", "elapsed", time.Since(pollStart),
 			"motion_done", fr.MotionDone, "joint_deg", fr.JointDegs, "target_deg", targetDeg,
 			"error_code", fr.ErrorCode, "e_stop", fr.EmergencyStop)
-		if fr.EmergencyStop {
-			return errors.New("controller e-stopped during motion")
-		}
-		if fr.ErrorCode != 0 && !isWarningCode(fr.ErrorCode) {
-			return fmt.Errorf("controller reported a fault during motion: %s", faultCodeString(fr.ErrorCode))
+		if err := motionFault(fr); err != nil {
+			return err
 		}
 		if fr.MotionDone {
 			if jointsCloseDeg(fr.JointDegs, targetDeg, jointToleranceDeg) {
@@ -619,11 +613,8 @@ func (s *fairinoArm) waitForCartesianMotionDone(ctx context.Context) error {
 	for {
 		fr, ok, _ := s.status.latest()
 		if ok {
-			if fr.EmergencyStop {
-				return errors.New("controller e-stopped during motion")
-			}
-			if fr.ErrorCode != 0 && !isWarningCode(fr.ErrorCode) {
-				return fmt.Errorf("controller reported a fault during motion: %s", faultCodeString(fr.ErrorCode))
+			if err := motionFault(fr); err != nil {
+				return err
 			}
 			if fr.MotionDone {
 				return nil
@@ -640,6 +631,16 @@ func (s *fairinoArm) waitForCartesianMotionDone(ctx context.Context) error {
 		case <-time.After(motionPollInterval):
 		}
 	}
+}
+
+func motionFault(fr statusFrame) error {
+	if fr.EmergencyStop {
+		return errors.New("controller e-stopped during motion")
+	}
+	if fr.ErrorCode != 0 && !isWarningCode(fr.ErrorCode) {
+		return fmt.Errorf("controller reported a fault during motion: %s", faultCodeString(fr.ErrorCode))
+	}
+	return nil
 }
 
 func (s *fairinoArm) stopAfterFailure(ctx context.Context) {
@@ -807,15 +808,6 @@ func (s *fairinoArm) Stop(ctx context.Context, extra map[string]interface{}) err
 		s.logger.Warnw("STOP acknowledged but the arm was not confirmed at rest", "err", err)
 	}
 	return nil
-}
-
-func (s *fairinoArm) MoveThroughJointPositionsStreamed(
-	ctx context.Context,
-	batches <-chan []arm.TrajectoryPoint,
-	responses chan<- arm.Response,
-	extra map[string]interface{},
-) error {
-	return rdkgrpc.UnimplementedError
 }
 
 func (s *fairinoArm) Properties(ctx context.Context, extra map[string]interface{}) (arm.Properties, error) {
