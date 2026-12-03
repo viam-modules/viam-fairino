@@ -1,7 +1,4 @@
-// fairino-test is a hardware bring-up CLI for driving a real Fairino controller
-// directly, without a running viam-server. It exercises the same code paths as
-// the module (arm MoveJ, gripper MoveGripper) so behavior seen here matches the
-// deployed component.
+// fairino-test drives a real Fairino controller directly, without viam-server.
 //
 // Usage:
 //
@@ -21,11 +18,6 @@
 //	gripper open                 open (MoveGripper to open position)
 //	gripper close                close (MoveGripper to grab position)
 //	gripper move <pos 0-100>     move to an explicit position
-//
-// Example:
-//
-//	go run ./cmd/fairino-test -host 10.1.7.1 gripper open
-//	go run ./cmd/fairino-test -host 10.1.7.1 jog 6 15
 package main
 
 import (
@@ -241,9 +233,7 @@ func runGripper(ctx context.Context, host string, logger logging.Logger, args []
 		fmt.Println("deactivated (ActGripper 0 / reset)")
 		return nil
 	case "reset":
-		// The command protocol has no general error-reset (the XML-RPC-era
-		// "ResetAllError" has no chapter-7 equivalent), so this is now just the
-		// reset+activate cycle, which is what actually clears a stuck gripper.
+		// The command protocol has no error-reset; the reset+activate cycle is what clears a stuck gripper.
 		st, err := g.DoCommand(ctx, map[string]any{"command": "activate"})
 		if err != nil {
 			return err

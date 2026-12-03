@@ -14,8 +14,6 @@ import (
 	"go.viam.com/rdk/resource"
 )
 
-// buildGripperPayload extends buildTestPayload to a full-length frame with
-// known values in every gripper field (Table 2-2 rows 41, 56-63).
 func buildGripperPayload(motionDone uint8, position uint8) []byte {
 	p := make([]byte, minGripperPayloadLen)
 	copy(p, buildTestPayload())
@@ -55,16 +53,11 @@ func TestParseStatusGripperFields(t *testing.T) {
 		t.Errorf("temp/voltage wrong: %d %d", fr.GripperTemp, fr.GripperVoltage)
 	}
 
-	// The arm's own fields must still decode from the longer payload — the
-	// gripper offsets sit past them, so a bad offset would corrupt neither, but
-	// a bad *length* guard would drop them.
 	if !fr.MotionDone || !fr.EmergencyStop {
 		t.Error("arm fields lost when parsing a full-length payload")
 	}
 }
 
-// A frame that stops at the arm's field set must parse, with the gripper fields
-// explicitly marked invalid rather than silently reading as zero.
 func TestParseStatusGripperFieldsAbsent(t *testing.T) {
 	fr, ok := parseStatus(buildTestPayload(), 1)
 	if !ok {
@@ -75,8 +68,6 @@ func TestParseStatusGripperFieldsAbsent(t *testing.T) {
 	}
 }
 
-// newTestGripper builds a gripper whose status client is pre-seeded with fr and
-// never started, so state-reading paths can be tested without a controller.
 func newTestGripper(t *testing.T, fr statusFrame) *fairinoGripper {
 	t.Helper()
 	model, err := makeGripperModel("test", gripperStrokeMM)
@@ -105,8 +96,6 @@ func frameWith(t *testing.T, motionDone, position uint8) statusFrame {
 	return fr
 }
 
-// The DH encoding distinguishes "clamped" (2) from "clamped then dropped" (3).
-// Only 2 is holding — 3 means the part is gone.
 func TestIsHoldingSomethingDHEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		motionDone  uint8
@@ -132,8 +121,6 @@ func TestIsHoldingSomethingDHEncoding(t *testing.T) {
 	}
 }
 
-// CurrentInputs must track the live position from the status feed, so the 3D
-// scene shows the fingers where they actually are.
 func TestCurrentInputsFromStatusFrame(t *testing.T) {
 	closed := newTestGripper(t, frameWith(t, gripperMotionStopped, 0))
 	open := newTestGripper(t, frameWith(t, gripperMotionStopped, 100))
@@ -154,8 +141,6 @@ func TestCurrentInputsFromStatusFrame(t *testing.T) {
 	}
 }
 
-// A frame too short to carry the gripper fields must be an explicit error, not
-// a confident report of position 0 / not-holding.
 func TestGripperStateRejectsShortFrame(t *testing.T) {
 	fr, ok := parseStatus(buildTestPayload(), 1)
 	if !ok {
@@ -170,9 +155,7 @@ func TestGripperStateRejectsShortFrame(t *testing.T) {
 	}
 }
 
-// formatMoveGripper must reproduce the manual's own example (Table 7-1-4)
-// exactly — this is the wire format, so a stray space or float rendering breaks
-// the controller's parser.
+// Expected string is the manual's MoveGripper example (Table 7-1-4).
 func TestFormatMoveGripperMatchesManual(t *testing.T) {
 	got := formatMoveGripper(moveGripperParams{
 		Index: 1, Pos: 51, Vel: 68, Force: 64, MaxTime: 30000,
@@ -185,8 +168,7 @@ func TestFormatMoveGripperMatchesManual(t *testing.T) {
 }
 
 func TestParseIntList(t *testing.T) {
-	// GetRobotErrorCode's example separator is a comma; GetGripperConfig's is
-	// whitespace. Both have to work.
+	// GetRobotErrorCode replies comma-separated, GetGripperConfig whitespace-separated.
 	for _, tc := range []struct {
 		in   string
 		want []int
@@ -208,8 +190,6 @@ func TestParseIntList(t *testing.T) {
 	}
 }
 
-// errcode 73 must stay detectable through a wrap, from both response shapes:
-// a plain errcode and an embedded Lua script error.
 func TestControllerErrcodeDetection(t *testing.T) {
 	plain := fmt.Errorf("gripper move: %w", parseErrcode("73"))
 	if !isControllerErrcode(plain, errcodeGripperMove) {
@@ -229,9 +209,7 @@ func TestControllerErrcodeDetection(t *testing.T) {
 
 var _ resource.Resource = (*fairinoGripper)(nil)
 
-// The controller admits one status-port client at a time, so resources on the
-// same host must share a single reader: two acquires yield the same client, and
-// only the last release stops it.
+// The controller admits one status-port client at a time, so resources on a host share one reader.
 func TestSharedStatusClientRefcount(t *testing.T) {
 	logger := logging.NewTestLogger(t)
 	host := "203.0.113.1" // TEST-NET-3: never routable, so the reader just retries

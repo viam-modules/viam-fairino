@@ -2,8 +2,7 @@ package viamfairino
 
 import "testing"
 
-// realFR5SoftwareVersion is the actual GetSoftwareVersion (CMD_ID 905) response
-// DATA captured from an FR5 at 10.1.7.1.
+// GetSoftwareVersion (CMD_ID 905) reply captured from a real FR5.
 const realFR5SoftwareVersion = "FR5-V1-002(V6.0),v3.9.4,V3.9.22-QX"
 
 func TestParseSoftwareVersion(t *testing.T) {
@@ -43,13 +42,11 @@ func TestModelFromRobotModel(t *testing.T) {
 		{"FR5-wml", ModelFR5WML, true},
 		// FAIRINO's model table lists the FR5-WML as a custom model.
 		{"FRCustom(8)-V1-002(FR5-WML)", ModelFR5WML, true},
-		// The real FR20 reports "FR20-V1-001(V6.0)"; FAIRINO's model table
-		// also lists a V5.0 revision. Matched on the main-model token.
+		// The real FR20 reports "FR20-V1-001(V6.0)"; FAIRINO's model table also lists a V5.0 revision.
 		{"FR20-V1-001(V6.0)", ModelFR20, true},
 		{"FR20-V1-000(V5.0)", ModelFR20, true},
 		{"fr20", ModelFR20, true},
 		{"FR200-V1-001", "", false},
-		// Unsupported / unknown.
 		{"FR3-V1-001", "", false},
 		{"FR10", "", false},
 		{"FR30-V1-001(V6.0)", "", false},

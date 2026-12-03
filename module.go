@@ -1,30 +1,5 @@
-// Package viamfairino implements Fairino FR-series arms (FR5, FR5-WML, and
-// FR20, selected via Config.Model) as a Viam arm component.
-//
-// A statusClient (status.go) reads the controller's 8083 status broadcast
-// and backs the read-only arm.Arm methods (JointPositions, CurrentInputs,
-// IsMoving, Status, DoCommand status dump). A commandClient (command.go)
-// sends motion commands on the controller's 8080 command port, via the
-// shared moveToJointPositionsOnce primitive: MoveToJointPositions calls it
-// directly for a single target, MoveThroughJointPositions loops it for a
-// multi-waypoint sequence, and GoToInputs delegates to
-// MoveThroughJointPositions. MoveToPosition (Cartesian moves) delegates to a
-// motion.Service (this robot's default "builtin" service unless Config.Motion
-// names another one) rather than planning IK itself — mirrors
-// viam-ufactory-xarm's MoveToPosition, not viam-dobot's self-contained
-// armplanning.MoveArm, specifically to keep the nlopt/cgo dependency that
-// motion planning needs out of this module's own binary (see
-// MoveToPosition's doc comment for what this requires in the robot's JSON
-// config). Kinematics returns a real link/geometry model (kinematics.go),
-// parsed from the selected model's URDF shipped in the module tarball (see
-// arm/fr5_SOURCES.md / arm/fr5wml_SOURCES.md / arm/fr20_SOURCES.md for
-// provenance); Geometries and Get3DModels both use that same model and its
-// bundled meshes. EndPosition is implemented via forward kinematics (see its
-// own doc comment for the still-open design question). Stop is still stubbed.
-//
-// The wire protocols use degrees and millimeters (constants.go/status.go/
-// command.go); all conversion to radians/SI happens in this file, at the
-// arm.Arm boundary.
+// Package viamfairino implements Fairino FR-series arms as a Viam arm component.
+// The controller speaks degrees and millimeters; conversion to radians/SI happens in this file.
 package viamfairino
 
 import (
@@ -60,101 +35,35 @@ func init() {
 }
 
 type Config struct {
-	// Host is the controller IP address; defaults to 192.168.58.2 (the
-	// Fairino factory default). The controller's ports are fixed (status
-	// 8083, commands 8080) and deliberately not configurable.
 	Host string `json:"host,omitempty"`
 
-	// Model selects which robot's kinematics/meshes to load: "fr5" (standard
-	// FR5), "fr5-wml" (long-reach FR5-WML), or "fr20" (FR20). Optional: if
-	// empty, the model is auto-detected at construction by querying the
-	// controller's GetSoftwareVersion (see NewFairino/detectModel). Set it
-	// explicitly to override detection or to let the arm construct while the
-	// robot is unreachable. Validated against modelRegistry when non-empty.
 	Model string `json:"model,omitempty"`
 
-	// ToolNum selects the tool coordinate frame (manual: 0-14) used for
-	// MoveJ's toolNum field. A pointer so "unset" is distinguishable from
-	// "explicitly 0": when nil, every move resolves it to whatever tool is
-	// *currently active on the controller* (the status feed's live tool_num,
-	// see resolveToolNum) instead of assuming 0. This matters because
-	// GetForwardKin (used to fill MoveJ's desc_pos) takes no tool-number
-	// argument of its own — it always returns the pose in whatever tool
-	// frame is active on the controller, independent of this config. Sending
-	// a MoveJ whose own toolNum field names a different tool than
-	// GetForwardKin actually used is rejected by the controller (confirmed
-	// on hardware: errcode 14, "the instruction execution failed", when the
-	// controller's active tool had been changed from the pendant/WebApp to
-	// something other than this config's old hardcoded 0 default). Set this
-	// explicitly to pin a specific tool regardless of what the pendant has
-	// active.
+	// nil means the controller's active tool: GetForwardKin always reports in it,
+	// and a MoveJ naming a different tool fails with errcode 14.
 	ToolNum *int `json:"tool_num,omitempty"`
 
-	// WorkpieceNum selects the workpiece coordinate frame (manual: 0-14)
-	// used for MoveJ's workPieceNum field. Default 0 (base workpiece) —
-	// since that's also the zero value, there's no separate "unset"
-	// sentinel needed (unlike ToolNum above, nothing analogous to
-	// GetForwardKin's active-tool dependency applies to the workpiece
-	// frame).
 	WorkpieceNum int `json:"workpiece_num,omitempty"`
 
-	// JointSpeedPercent is the MoveJ "speed" field (manual: 1-100). Zero
-	// (unset) defaults to 20, matching fairino-python-sdk's own MoveJ
-	// default (vel=20.0) — not otherwise documented as a controller-side
-	// default, so this module picks the same value the vendor SDK does.
 	JointSpeedPercent int `json:"joint_speed_percent,omitempty"`
 
-	// UseURDF selects the selected model's on-disk URDF as the kinematics
-	// source instead of the default embedded JSON (kinematics.go). The URDF
-	// path requires VIAM_MODULE_ROOT to be set (true for a normally-deployed
-	// module; not automatically true for e.g. bare `go test`). See PLAN.md
-	// Step 10 for why JSON is the default: among other things, it's the only
-	// one the Viam app's joint-limit sliders currently parse correctly.
+	// JSON kinematics are the default because the Viam app's joint-limit sliders only parse those correctly.
 	UseURDF bool `json:"use_urdf,omitempty"`
 
-	// MeshDecimationRatios is only used when UseURDF is true; forwarded
-	// as-is to referenceframe.ParseModelXMLFile. nil means no decimation.
-	// See that function's doc comment for the per-collision-mesh ordering
-	// it expects (document order: base_link, then the 6 links in URDF
-	// joint order — not one entry per joint).
 	MeshDecimationRatios []float64 `json:"mesh_decimation_ratios,omitempty"`
 
-	// Motion names the motion.Service MoveToPosition delegates to (see that
-	// method's doc comment). Empty (the default) means "use this robot's
-	// default 'builtin' motion service if one is available" — an optional
-	// dependency, so the arm still constructs successfully even if it isn't
-	// (MoveToPosition then just errors when actually called). Naming a
-	// service explicitly makes it a hard dependency instead: construction
-	// fails if that named service isn't available.
 	Motion string `json:"motion,omitempty"`
 
-	// BlendTimeMs is MoveJ's non-blocking "blendT" (manual Table 2-1), used
-	// for every waypoint but the last in a multi-waypoint move
-	// (MoveThroughJointPositions, and GoToInputs/MoveToPosition which
-	// delegate to it). Zero (default) disables blending: every waypoint
-	// stops fully, matching this module's pre-blending behavior. Range
-	// [0,500]; see README for the IK "cut corner" caveat.
+	// MoveJ blendT in ms (manual Table 2-1).
 	BlendTimeMs int `json:"blend_time_ms,omitempty"`
 }
 
-// Validate ensures all parts of the config are valid. Host is optional (it
-// has a default) and any non-empty value is accepted as-is — a bad address
-// surfaces as a dial error from the status client. Also declares Motion (see
-// its doc comment) as a dependency — required if named explicitly, optional
-// (defaulting to "builtin") otherwise — mirroring viam-ufactory-xarm's
-// Validate exactly; this is what actually gets the motion service into the
-// resource.Dependencies map handed to NewFairino, not just it existing on
-// the robot.
 func (cfg *Config) Validate(path string) ([]string, []string, error) {
-	// Model is optional — empty means auto-detect at construction. Only
-	// validate it when set.
 	if cfg.Model != "" {
 		if _, ok := modelRegistry[cfg.Model]; !ok {
 			return nil, nil, fmt.Errorf("%s: unsupported model %q; supported models: %s", path, cfg.Model, supportedModels())
 		}
 	}
-	// ToolNum is a pointer (nil = "unset", see its doc comment); only
-	// validate it when the caller actually set one.
 	if cfg.ToolNum != nil {
 		if v := *cfg.ToolNum; v < 0 || v > 14 {
 			return nil, nil, fmt.Errorf("%s: tool_num must be between 0 and 14, got %d", path, v)
@@ -179,8 +88,7 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 	return deps, optionalDeps, nil
 }
 
-// defaultJointSpeedPercent is used when Config.JointSpeedPercent is unset
-// (zero value) — see that field's doc comment.
+// Matches fairino-python-sdk's MoveJ default (vel=20).
 const defaultJointSpeedPercent = 20
 
 type fairinoArm struct {
@@ -190,25 +98,15 @@ type fairinoArm struct {
 	logger logging.Logger
 	cfg    *Config
 
-	// host is the resolved controller address (cfg.Host or the default). Kept
-	// separately because it is the key the shared status client is registered
-	// under — releasing with cfg.Host would miss the default-host case.
+	// Shared clients are keyed by the resolved host; cfg.Host is empty when defaulted.
 	host string
 
-	// model is the selected robot's kinematic model, built once at
-	// construction time by kinematics.go's makeModelFrame (per conf.Model).
 	model referenceframe.Model
 
-	// meshVisualDir is the selected model's visual-mesh directory (relative to
-	// VIAM_MODULE_ROOT) that Get3DModels serves from — set from the model's
-	// modelRegistry entry at construction.
 	meshVisualDir string
 
-	// motion is the motion.Service MoveToPosition delegates to; nil if none
-	// was available (see Config.Motion's doc comment and MoveToPosition's).
 	motion motion.Service
 
-	// meshMu guards meshCache — see Get3DModels.
 	meshMu    sync.Mutex
 	meshCache map[string]*commonpb.Mesh
 
@@ -229,17 +127,8 @@ func newViamFairinoFairino(ctx context.Context, deps resource.Dependencies, rawC
 	return NewFairino(ctx, deps, rawConf.ResourceName(), conf, logger)
 }
 
-// detectModelTimeout bounds the GetSoftwareVersion round-trip used for model
-// auto-detection at construction, so a dead/wrong host fails fast instead of
-// hanging module startup.
 const detectModelTimeout = 5 * time.Second
 
-// detectModel queries the controller's GetSoftwareVersion (CMD_ID 905) and maps
-// its reported robotModel to a modelRegistry key. Returns an error if the query
-// fails (robot unreachable) or the robotModel is unrecognized — in both cases
-// the caller should tell the user to set model explicitly. The raw version
-// fields are logged so an unrecognized robotModel is visible for adding a
-// mapping.
 func detectModel(ctx context.Context, cmd *commandClient, logger logging.Logger) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, detectModelTimeout)
 	defer cancel()
@@ -268,8 +157,6 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	}
 
 	cmd := acquireCommandClient(host, commandPort, logger)
-	// Release the shared command client if construction fails before the
-	// resource takes ownership (its Close is what releases it thereafter).
 	cmdOwned := false
 	defer func() {
 		if !cmdOwned {
@@ -277,9 +164,6 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		}
 	}()
 
-	// Resolve the robot model. An explicit conf.Model wins (and lets the arm
-	// construct while the robot is unreachable); otherwise auto-detect it by
-	// querying the controller (detectModel), which needs a live connection.
 	modelName := conf.Model
 	if modelName == "" {
 		detected, err := detectModel(ctx, cmd, logger)
@@ -296,16 +180,9 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		cancelFunc()
 		return nil, err
 	}
-	// modelName is either validated (Validate) or came from detectModel, so
-	// this lookup can't miss.
+	// Can't miss: modelName was validated or came from detectModel.
 	assets := modelRegistry[modelName]
 
-	// Resolve the motion service MoveToPosition delegates to (see its doc
-	// comment). An explicitly-named service is a hard dependency — fail
-	// construction if it's missing. The implicit "builtin" default is
-	// optional: log and continue with motionSvc == nil rather than fail,
-	// since a fairino arm with no Cartesian-motion needs shouldn't refuse to
-	// construct over it — mirrors viam-ufactory-xarm's NewXArm exactly.
 	var motionSvc motion.Service
 	if conf.Motion != "" {
 		motionSvc, err = motion.FromProvider(deps, conf.Motion)
@@ -333,9 +210,7 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		cancelFunc:    cancelFunc,
 	}
 	cmdOwned = true // s now owns cmd; its Close releases it
-	// Wait for the first status frame so early API calls don't race the
-	// connection; warn rather than fail so the resource can come up while the
-	// robot is off and recover via the reconnect loop.
+	// Warn rather than fail so the arm can come up while the robot is off; the status client reconnects.
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if _, err := s.status.waitForFrame(waitCtx); err != nil {
@@ -349,8 +224,6 @@ func (s *fairinoArm) Name() resource.Name {
 	return s.name
 }
 
-// latestFrame fetches the latest status frame, blocking briefly if none has
-// arrived yet (typical right after startup).
 func (s *fairinoArm) latestFrame(ctx context.Context) (statusFrame, error) {
 	fr, ok, _ := s.status.latest()
 	if ok {
@@ -359,11 +232,6 @@ func (s *fairinoArm) latestFrame(ctx context.Context) (statusFrame, error) {
 	return s.status.waitForFrame(ctx)
 }
 
-// resolveToolNum returns the tool frame index to send as a MoveJ/MoveL
-// toolNum field: Config.ToolNum when explicitly set, otherwise the
-// controller's own live active-tool index from the status feed
-// (fr.ToolNum). See Config.ToolNum's doc comment for why the unset case
-// can't just default to a fixed value like 0.
 func (s *fairinoArm) resolveToolNum(ctx context.Context) (int, error) {
 	if s.cfg.ToolNum != nil {
 		return *s.cfg.ToolNum, nil
@@ -375,7 +243,6 @@ func (s *fairinoArm) resolveToolNum(ctx context.Context) (int, error) {
 	return int(fr.ToolNum), nil
 }
 
-// JointPositions returns the current joint positions of the arm.
 func (s *fairinoArm) JointPositions(ctx context.Context, extra map[string]interface{}) ([]referenceframe.Input, error) {
 	fr, err := s.latestFrame(ctx)
 	if err != nil {
@@ -392,12 +259,7 @@ func (s *fairinoArm) CurrentInputs(ctx context.Context) ([]referenceframe.Input,
 	return s.JointPositions(ctx, nil)
 }
 
-// IsMoving reports whether the controller considers the robot "in place".
-//
-// TODO(phase 2+): robot_motion_done may only reflect commanded-motion
-// completion, not pendant/drag-mode motion. If hardware testing shows drag
-// moves reported as done, fold in program_state == running and/or joint-delta
-// detection. See PLAN.md, Risks #3.
+// TODO: robot_motion_done may not reflect pendant/drag-mode motion; unverified on hardware.
 func (s *fairinoArm) IsMoving(ctx context.Context) (bool, error) {
 	fr, ok, err := s.status.latest()
 	if !ok {
@@ -409,10 +271,7 @@ func (s *fairinoArm) IsMoving(ctx context.Context) (bool, error) {
 	return !fr.MotionDone, nil
 }
 
-// Status is the resource health surface: connection state and a decoded
-// summary while the status stream is live, or the connection error when it
-// is down (which surfaces the resource as unhealthy in the machine status
-// API rather than only failing lazily on use).
+// Errors while the status stream is down so the machine status API shows the arm unhealthy.
 func (s *fairinoArm) Status(ctx context.Context) (map[string]interface{}, error) {
 	fr, ok, err := s.status.latest()
 	if !ok {
@@ -432,15 +291,6 @@ func (s *fairinoArm) Status(ctx context.Context) (map[string]interface{}, error)
 	}, nil
 }
 
-// DoCommand exposes the full decoded status for bring-up and debugging, plus
-// drag-teach (free-drive) mode control and the edge-rotation primitive:
-//
-//	{"command": "status"} → every Phase 1 field plus payload diagnostics.
-//	{"command": "enter_drag_mode"} → DragTeachSwitch(1)
-//	{"command": "exit_drag_mode"} → DragTeachSwitch(0)
-//	{"command": "rotate_around_edge", "degrees": <float>, "axis": "x"|"y"|"z" (optional, default "x"), "speed": <float> (optional, default 100)}
-//	  → rotates the TCP in place around the currently-active tool frame's
-//	    origin; see rotateAroundEdge's doc comment.
 func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	command, _ := cmd["command"].(string)
 	switch command {
@@ -467,14 +317,14 @@ func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) 
 		}
 		speed, ok := floatFromCmd(cmd, "speed")
 		if !ok {
-			speed = 100 // matches the original script's own --speed default
+			speed = 100
 		}
 		if speed <= 0 || speed > 100 {
 			return nil, fmt.Errorf("rotate_around_edge: speed must be between 0 and 100, got %v", speed)
 		}
 		axis, _ := cmd["axis"].(string)
 		if axis == "" {
-			axis = "x" // the original script's only validated axis
+			axis = "x"
 		}
 		return s.rotateAroundEdge(ctx, axis, degrees, speed)
 	default:
@@ -482,13 +332,9 @@ func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) 
 	}
 }
 
-// floatFromCmd reads a numeric DoCommand parameter, returning (0, false) when
-// it's absent or not a number. Unlike gripper.go's intFromCmd, this returns
-// a presence bool instead of treating 0 as "absent" — 0 is a legitimate
-// "degrees" value (e.g. a no-op rotation), so it can't double as a sentinel.
 func floatFromCmd(cmd map[string]any, key string) (float64, bool) {
 	switch v := cmd[key].(type) {
-	case float64: // JSON numbers arrive as float64
+	case float64:
 		return v, true
 	case int:
 		return float64(v), true
@@ -497,8 +343,7 @@ func floatFromCmd(cmd map[string]any, key string) (float64, bool) {
 	}
 }
 
-// statusDump flattens a statusFrame into a JSON-friendly map (float64, bool,
-// string, and []interface{} values only, per structpb).
+// Values are limited to float64, bool, string and []interface{} for structpb.
 func statusDump(fr statusFrame) map[string]interface{} {
 	p := fr.RawPayload
 	return map[string]interface{}{
@@ -545,62 +390,24 @@ func ftData(payload []byte) []interface{} {
 	return out
 }
 
-// ---------- arm.Arm: motion ----------
-
-// Motion-completion polling constants, mirroring viam-dobot's
-// waitForMotionCompleteLocked (arm/cr10a.go there) adapted to Fairino's
-// statusFrame. motionPollInterval matches the poll cadence status.go's own
-// waitForFrame already uses elsewhere in this package.
 const (
 	motionPollInterval = 20 * time.Millisecond
 
-	// motionStartGrace is how long we wait after a MoveJ ack for MotionDone
-	// to flip false (motion actually started) before falling through to the
-	// completion poll anyway — covers zero-distance moves and commands that
-	// finish faster than our poll cadence.
+	// MotionDone may never flip false for zero-distance moves or ones shorter than a poll interval.
 	motionStartGrace = 200 * time.Millisecond
 
-	// jointToleranceDeg is the per-joint slop accepted when confirming a
-	// completed move actually reached its target, degrees.
 	jointToleranceDeg = 0.5
 )
 
-// MoveToJointPositions moves the arm's joints to the given positions via a
-// single blocking MoveJ() (manual §2.1). See moveToJointPositionsOnce for
-// the actual mechanics — this just wraps it with this module's own
-// single-operation bookkeeping, since it's a standalone public entry point.
 func (s *fairinoArm) MoveToJointPositions(ctx context.Context, positions []referenceframe.Input, extra map[string]interface{}) error {
 	ctx, done := s.opMgr.New(ctx)
 	defer done()
 	return s.moveToJointPositionsOnce(ctx, positions, blendTBlocking)
 }
 
-// blendTBlocking is moveJParams.BlendT's "-1": decelerate to a full stop at
-// this waypoint before any next queued motion.
 const blendTBlocking = -1
 
-// moveToJointPositionsOnce sends a single blocking MoveJ() (manual §2.1) and
-// waits for completion. It returns once the controller reports the move
-// complete (statusFrame.MotionDone) and the joints are within tolerance of
-// the target, or once ctx is cancelled — in which case it sends STOP before
-// returning ctx.Err(), mirroring viam-dobot's cancellation handling.
-//
-// Shared by MoveToJointPositions (always blendTBlocking) and
-// MoveThroughJointPositions (chooses blendT per waypoint). Deliberately does
-// NOT call s.opMgr.New itself: operation.SingleOperationManager cancels the
-// previous operation the moment a new one starts, so if this were called
-// per-waypoint from inside a loop that's already under one opMgr operation,
-// each waypoint would immediately cancel the one before it. The public entry
-// points (MoveToJointPositions, MoveToPosition) own the single opMgr.New call
-// for the whole move; this is the shared mechanics underneath.
-//
-// blendTBlocking waits for physical completion (statusFrame.MotionDone, joints
-// within tolerance), sending STOP and returning ctx.Err() on cancellation. Any
-// positive blendT (a blend — see Config.BlendTimeMs) returns as soon as the
-// command is acked; the caller must send the next waypoint immediately so the
-// controller's own motion queue blends between them. blendT == 0 is rejected: a
-// 0ms blend is indistinguishable from a full stop, so it's never a meaningful
-// value to send.
+// MoveJ (manual §2.1).
 func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []referenceframe.Input, blendT float64) error {
 	if blendT == 0 {
 		return errors.New("moveToJointPositionsOnce: blendT must not be 0 (0ms blend is no different from a full stop)")
@@ -614,14 +421,7 @@ func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []r
 	}
 	s.logger.Debugw("moveToJointPositionsOnce: target", "target_deg", targetDeg)
 
-	// desc_pos: see moveJParams.Pose's doc comment in command.go — the
-	// controller validates this against the joint target, so it must be the
-	// real forward-kinematics pose for targetDeg, not a placeholder. Fetched
-	// from the controller itself (GetForwardKin) rather than computed from
-	// s.model — this is proven working on hardware, and MoveToPosition
-	// (which now has a real kinematic model available) still routes through
-	// this same path via MoveThroughJointPositions, so there was no reason
-	// to change it.
+	// The controller validates desc_pos against the joint target, so it must be the real FK pose.
 	targetPose, err := s.cmd.getForwardKin(ctx, targetDeg)
 	if err != nil {
 		s.logger.Debugw("moveToJointPositionsOnce: GetForwardKin failed", "err", err)
@@ -640,7 +440,7 @@ func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []r
 		ToolNum:      toolNum,
 		WorkPieceNum: s.cfg.WorkpieceNum,
 		SpeedPercent: float64(orDefaultInt(s.cfg.JointSpeedPercent, defaultJointSpeedPercent)),
-		AccelPercent: 0, // reserved/non-functional on the controller — see moveJParams.AccelPercent
+		AccelPercent: 0, // reserved; the controller ignores it
 		OverridePct:  100,
 		BlendT:       blendT,
 	}
@@ -651,9 +451,7 @@ func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []r
 	}
 
 	if blendT > 0 {
-		// Blend: queued, blending into whatever's sent next — nothing to wait
-		// for. blendT > 0 rather than != blendTBlocking as a precaution: any
-		// non-positive value falls through to waiting.
+		// Return on ack so the caller sends the next waypoint and the controller blends into it.
 		s.logger.Debugw("moveToJointPositionsOnce: MoveJ acknowledged (blend), not waiting for completion", "elapsed", time.Since(moveStart))
 		return nil
 	}
@@ -664,14 +462,7 @@ func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []r
 	return err
 }
 
-// waitForMotionComplete polls the status stream until the controller
-// reports the move done (statusFrame.MotionDone) and the joints are within
-// jointToleranceDeg of targetDeg, or returns an error if the controller
-// e-stops or latches a fault mid-move. On ctx cancellation it issues STOP
-// on a fresh short-lived context before returning ctx.Err(), same shape as
-// viam-dobot's waitForMotionCompleteLocked.
 func (s *fairinoArm) waitForMotionComplete(ctx context.Context, targetDeg [6]float64) error {
-	// Per-poll-tick Debug logging of the MotionDone/JointDegs transitions.
 	pollStart := time.Now()
 	s.logger.Debugw("waitForMotionComplete: entering start-grace phase", "grace", motionStartGrace)
 
@@ -683,15 +474,13 @@ func (s *fairinoArm) waitForMotionComplete(ctx context.Context, targetDeg [6]flo
 			"motion_done", fr.MotionDone, "joint_deg", fr.JointDegs, "e_stop", fr.EmergencyStop)
 		if ok && !fr.MotionDone {
 			s.logger.Debugw("waitForMotionComplete: motion started", "elapsed", time.Since(pollStart))
-			break // motion has started
+			break
 		}
 		if ok && fr.EmergencyStop {
 			return errors.New("controller is e-stopped — motion did not start")
 		}
 		select {
 		case <-startCtx.Done():
-			// No transition seen within the grace window — fall through to
-			// the completion poll anyway; covers zero-distance moves.
 			s.logger.Debugw("waitForMotionComplete: start-grace window elapsed with no MotionDone transition, falling through to completion poll", "elapsed", time.Since(pollStart))
 			goto completed
 		case <-time.After(motionPollInterval):
@@ -727,9 +516,7 @@ completed:
 		if fr.MotionDone {
 			if jointsCloseDeg(fr.JointDegs, targetDeg, jointToleranceDeg) {
 				if fr.ErrorCode != 0 {
-					// A warning (e.g. joint configuration warning) doesn't stop
-					// the controller; the joints reached the target, so the move
-					// succeeded. Surface it without failing the call.
+					// Warnings don't stop the controller and the joints reached the target, so the move succeeded.
 					s.logger.Warnw("Fairino controller raised a warning during motion; move completed",
 						"warning", faultCodeString(fr.ErrorCode), "joint_deg", fr.JointDegs)
 				}
@@ -742,38 +529,14 @@ completed:
 	}
 }
 
-// moveLAckTimeout bounds the MoveL ack wait when the caller's context
-// carries no deadline. Generous on purpose: unlike MoveJ, MoveL's ack was
-// found not to return until the physical motion segment completes (see
-// moveL's doc comment in command.go) — same reasoning gripper.go's
-// moveGripperOnce uses for MoveGripper's comparably blocking ack, just with
-// a fixed bound here instead of one derived from a configured max-time,
-// since there's no equivalent config field for a rotation's expected
-// duration.
+// Generous because, unlike MoveJ, MoveL only acks once the motion has finished.
 const moveLAckTimeout = 60 * time.Second
 
-// cartesianMotionDoneTimeout bounds rotateAroundEdge's defensive post-MoveL
-// motion-done poll — short, because by the time MoveL's own ack returns the
-// move should already be physically complete (see moveL's doc comment);
-// this just catches the case where that isn't true.
+// Short because MoveL's ack already waited for the motion to finish.
 const cartesianMotionDoneTimeout = 5 * time.Second
 
-// rotateAroundEdge rotates the arm's tool-center-point in place around the
-// origin of its currently-active tool coordinate frame — ported from a
-// validated standalone test script that found a MoveL() (manual §2.3) whose
-// target pose exactly matches the arm's current pose, offset only by a
-// tool-coordinate-frame rotation (offset_flag=2), holds the tool's TCP
-// origin fixed while the arm reorients around it. If the active tool frame
-// is calibrated to a real contact point (e.g. a taught edge), this is a
-// pure pivot about that point — one controller-native command instead of a
-// hand-taught multi-waypoint joint-space arc.
-//
-// axis selects which of the tool frame's rotational axes degrees applies to
-// ("x", "y", or "z", case-insensitive — see axisOffset in command.go).
-// speedPercent is MoveL's speed/acc, 0-100 (DoCommand, the only caller,
-// already range-checks it). Returns tcp_pose_before/after (from the status
-// feed) for the same before/after drift visibility the original script
-// printed.
+// A MoveL (manual §2.3) to the current pose with only a tool-frame rotation offset (offset_flag=2)
+// holds the active tool's TCP fixed while the arm reorients around it (validated on hardware).
 func (s *fairinoArm) rotateAroundEdge(ctx context.Context, axis string, degrees, speedPercent float64) (map[string]interface{}, error) {
 	before, err := s.latestFrame(ctx)
 	if err != nil {
@@ -793,9 +556,7 @@ func (s *fairinoArm) rotateAroundEdge(ctx context.Context, axis string, degrees,
 		s.logger.CWarnw(ctx, "rotate_around_edge: tool coordinate frame looks unconfigured (all zero) — meaningless without a real edge-offset TCP", "tool_num", toolNum)
 	}
 
-	// Re-applies the tool's own already-read-back calibration to make it the
-	// controller's active tool — doesn't redefine it, just reactivates it
-	// (see setToolCoord's doc comment in command.go).
+	// Makes the tool active using its own read-back calibration; doesn't redefine it.
 	if err := s.cmd.setToolCoord(ctx, toolNum, toolCoord, 0, 0, 0); err != nil {
 		return nil, fmt.Errorf("SetToolCoord(%d): %w", toolNum, err)
 	}
@@ -813,13 +574,11 @@ func (s *fairinoArm) rotateAroundEdge(ctx context.Context, axis string, degrees,
 		SpeedPercent: speedPercent,
 		AccelPercent: speedPercent,
 		OverridePct:  100,
-		BlendR:       -1, // block: stop here, no multi-waypoint blending
+		BlendR:       -1, // blocking
 		OffsetFlag:   2,  // tool coordinate system
 		Offset:       [6]float64{0, 0, 0, dtRx, dtRy, dtRz},
 		OAcc:         speedPercent,
-		// VelAccMode 0 (percentage): with ~zero translation (target == current
-		// pose), speed/acc are the only meaningful lever for the rotation's
-		// pace — see moveLParams.VelAccMode's doc comment.
+		// Percentage mode: with ~zero translation, speed/acc are the only lever on rotation pace.
 		VelAccMode: 0,
 	}
 
@@ -849,16 +608,7 @@ func (s *fairinoArm) rotateAroundEdge(ctx context.Context, axis string, degrees,
 	}, nil
 }
 
-// waitForCartesianMotionDone is rotateAroundEdge's defensive post-MoveL
-// completion check. By the time MoveL's own ack returns, the physical move
-// should already be done (see moveL's doc comment) — this is a short,
-// best-effort poll, not the primary completion signal waitForMotionComplete
-// is for joint moves. Deliberately not shared with that function: there's
-// no discrete joint target to verify a Cartesian offset move against (only
-// MotionDone itself), so waitForMotionComplete's jointsCloseDeg check
-// doesn't apply here. On timeout, this logs a warning and returns nil (not
-// an error) — matching the original script, which trusted MoveL's own
-// blocking ack and only printed a warning on a motion-done timeout.
+// Best-effort: MoveL's ack already waited for the motion, so a timeout only warns.
 func (s *fairinoArm) waitForCartesianMotionDone(ctx context.Context) error {
 	deadline := time.Now().Add(cartesianMotionDoneTimeout)
 	for {
@@ -902,8 +652,6 @@ func jointsCloseDeg(a, b [6]float64, tolDeg float64) bool {
 	return true
 }
 
-// orDefaultInt returns def when v is the zero value, else v — for Config
-// fields whose valid range excludes 0 (see Config.JointSpeedPercent).
 func orDefaultInt(v, def int) int {
 	if v == 0 {
 		return def
@@ -918,24 +666,9 @@ func (s *fairinoArm) Close(context.Context) error {
 	return nil
 }
 
-// ---------- stubbed methods ----------
-
-// errPhase2 marks Stop, the one remaining stubbed method. Everything else
-// that needs the command port (MoveToJointPositions, MoveThroughJointPositions,
-// MoveToPosition, GoToInputs) is implemented.
 var errPhase2 = errors.New("not implemented yet; motion via the command port is planned but not yet built for this method")
 
-// EndPosition returns the current position of the arm, computed via the
-// kinematic model's forward kinematics (kinematics.go) from the current
-// joint positions — matches dobot's own EndPosition exactly (arm/cr10a.go:
-// model.Transform(inputs)).
-//
-// TEMPORARY: this unblocks the app's 3D scene viewer, which turned out to
-// require EndPosition to succeed before it renders anything at all — it's
-// not the final design. The real decision (serve the device-reported TCP
-// pose, tl_cur_pos, vs. compute via FK — and tl_cur_pos's Euler convention,
-// which was never confirmed against spatialmath's) is still open. See
-// PLAN.md Step 9.
+// TODO: decide FK vs the controller's tl_cur_pos; tl_cur_pos's Euler convention is unconfirmed.
 func (s *fairinoArm) EndPosition(ctx context.Context, extra map[string]interface{}) (spatialmath.Pose, error) {
 	inputs, err := s.CurrentInputs(ctx)
 	if err != nil {
@@ -944,29 +677,8 @@ func (s *fairinoArm) EndPosition(ctx context.Context, extra map[string]interface
 	return s.model.Transform(inputs)
 }
 
-// MoveToPosition moves the arm to the given absolute position by delegating
-// to a motion.Service (s.motion — this robot's default "builtin" service
-// unless Config.Motion names another one; see that field's doc comment).
-// Mirrors viam-ufactory-xarm's MoveToPosition exactly (arm/comm.go), NOT
-// viam-dobot's self-contained armplanning.MoveArm: the service does the
-// same IK/self-collision-aware planning (using this arm's own
-// Kinematics()/Geometries() via the robot's frame system) that
-// armplanning.MoveArm did, but the nlopt/cgo dependency that requires now
-// lives in viam-server's own builtin motion service binary instead of this
-// module's — Viam ships viam-server pre-built with that already resolved,
-// avoiding the runtime "libnlopt.so.0: cannot open shared object file"
-// deployment failure the previous approach hit.
-//
-// Requires this arm's robot-config JSON entry to include a "frame" block
-// (at minimum a "parent", e.g. "world") — without it, the arm is never
-// added to the frame system, "<name>_origin" never exists, and this fails
-// with "component named <name> not found in robot frame system". That's a
-// robot-config change, not something this module can supply on its own.
-//
-// Execution goes through GoToInputs below, not MoveThroughJointPositions
-// directly — that's what the builtin motion service's plan executor
-// actually calls (framesystem.InputEnabled), so GoToInputs can't be left
-// stubbed once this depends on a motion service.
+// Delegates to a motion service to keep motion planning's nlopt/cgo dependency out of this module's binary.
+// Requires a "frame" block in this arm's config, or the arm isn't in the frame system.
 func (s *fairinoArm) MoveToPosition(ctx context.Context, pose spatialmath.Pose, extra map[string]interface{}) error {
 	if s.motion == nil {
 		return errors.New("fairino cannot do MoveToPosition without a motion service available (see MoveToPosition's doc comment)")
@@ -980,26 +692,10 @@ func (s *fairinoArm) MoveToPosition(ctx context.Context, pose spatialmath.Pose, 
 	return err
 }
 
-// MoveThroughJointPositions moves the arm's joints through the given
-// positions in order, via moveToJointPositionsOnce per waypoint. Doesn't
-// call s.opMgr.New itself — see that method's doc comment for why — so a
-// direct caller other than MoveToPosition or GoToInputs (which wrap one
-// operation around the whole sequence) runs without single-operation
-// protection.
-//
-// options (MaxVelRads/MaxAccRads) isn't consumed: this module's command
-// protocol only has a single fixed per-config speed (Config.JointSpeedPercent).
-//
-// Blending: with Config.BlendTimeMs nonzero and more than one waypoint, every
-// waypoint but the last blends (non-blocking, no completion wait); the last
-// always blocks, so this still only returns once the arm is at rest at the
-// final target. Applies equally to GoToInputs/MoveToPosition's IK-planned
-// trajectories, since they delegate here too — see the README for the
-// resulting "cut corner" caveat.
+// options is ignored; speed comes only from Config.JointSpeedPercent.
+// Blending also applies to motion-service plans; see README for the cut-corner caveat.
 func (s *fairinoArm) MoveThroughJointPositions(ctx context.Context, positions [][]referenceframe.Input, options *arm.MoveOptions, extra map[string]interface{}) error {
 	for i, goal := range positions {
-		// The last waypoint always blocks; intermediate waypoints blend when
-		// Config.BlendTimeMs is set, otherwise they block too.
 		blendT := float64(blendTBlocking)
 		if s.cfg.BlendTimeMs > 0 && i < len(positions)-1 {
 			blendT = float64(s.cfg.BlendTimeMs)
@@ -1011,12 +707,7 @@ func (s *fairinoArm) MoveThroughJointPositions(ctx context.Context, positions []
 	return nil
 }
 
-// GoToInputs moves the arm's joints through the given series of joint
-// positions. Delegates to MoveThroughJointPositions — this is the method
-// RDK's builtin motion service's plan executor actually calls
-// (framesystem.InputEnabled) to drive a MoveToPosition plan, so this
-// couldn't stay stubbed once MoveToPosition depends on a motion service.
-// Mirrors viam-ufactory-xarm's GoToInputs exactly (arm/xarm.go).
+// The builtin motion service executes MoveToPosition plans through this.
 func (s *fairinoArm) GoToInputs(ctx context.Context, inputSteps ...[]referenceframe.Input) error {
 	return s.MoveThroughJointPositions(ctx, inputSteps, nil, nil)
 }
@@ -1046,23 +737,10 @@ func (s *fairinoArm) ManualMode(ctx context.Context, extra map[string]interface{
 	return false, rdkgrpc.UnimplementedError
 }
 
-// Kinematics returns the selected model's kinematic model, built once at
-// construction time (kinematics.go's makeModelFrame) from the model's embedded
-// JSON (or on-disk URDF if Config.UseURDF is set).
 func (s *fairinoArm) Kinematics(ctx context.Context) (referenceframe.Model, error) {
 	return s.model, nil
 }
 
-// Geometries returns the arm's current collision geometry: the kinematic
-// model's link geometries (parsed from the URDF's <collision> meshes,
-// kinematics.go) posed at the arm's current joint positions.
-//
-// Meshes go through rebuildMeshForPLYBug (see its doc comment) to work
-// around an RDK bug where a mesh loaded from STL serializes as garbage
-// binary bytes mislabeled ContentType "ply" — this broke the app's 3D scene
-// viewer's getGeometries call outright (goply panic: "Invalid ply file"),
-// confirmed via TestGeometryProtoRoundTrip. Non-mesh geometries (box,
-// sphere, capsule) aren't affected and pass through unchanged.
 func (s *fairinoArm) Geometries(ctx context.Context, extra map[string]interface{}) ([]spatialmath.Geometry, error) {
 	inputs, err := s.CurrentInputs(ctx)
 	if err != nil {
@@ -1079,24 +757,8 @@ func (s *fairinoArm) Geometries(ctx context.Context, extra map[string]interface{
 	return geoms, nil
 }
 
-// rebuildMeshForPLYBug works around an RDK bug in spatialmath.Mesh: a mesh
-// loaded from a non-PLY source (our case: STL, via
-// referenceframe.ParseModelXMLFile's <collision> mesh loading) has its
-// rawBytes field populated with the *original* file's bytes (raw binary
-// STL, in our case). Mesh.ensurePLYBytes only regenerates real PLY when
-// rawBytes is nil, so it returns those raw STL bytes unchanged — and
-// Mesh.ToProtobuf unconditionally labels whatever ensurePLYBytes returns as
-// ContentType "ply" regardless. The result: GetGeometries sends raw binary
-// STL data mislabeled as PLY, which goply (RDK's PLY reader) can't parse,
-// panicking with "Invalid ply file" the moment it reads the STL header
-// instead of the literal string "ply" — reproduced directly in
-// TestGeometryProtoRoundTrip. This affects any module serving Geometries()
-// for STL-sourced meshes, not just ours; worth reporting upstream.
-//
-// The fix: spatialmath.NewMesh(pose, triangles, label) — unlike the
-// STL/PLY-file constructors — never sets rawBytes, so a mesh built this way
-// correctly regenerates PLY on demand. Rebuilding from the same pose/
-// triangles/label is otherwise a no-op geometrically.
+// TODO: report upstream. RDK serializes an STL-loaded Mesh's raw STL bytes labeled "ply";
+// NewMesh never sets rawBytes, so the rebuilt mesh emits real PLY.
 func rebuildMeshForPLYBug(g spatialmath.Geometry) spatialmath.Geometry {
 	mesh, ok := g.(*spatialmath.Mesh)
 	if !ok {
@@ -1105,22 +767,7 @@ func rebuildMeshForPLYBug(g spatialmath.Geometry) spatialmath.Geometry {
 	return spatialmath.NewMesh(mesh.Pose(), mesh.Triangles(), mesh.Label())
 }
 
-// Get3DModels returns the bundled per-link visualization meshes as binary
-// glTF (GLB, model/gltf-binary — the app's 3D scene viewer renders glTF,
-// not PLY), keyed by link/frame name (the .glb filename minus extension,
-// e.g. "link6.glb" -> "link6", which matches the URDF's own link names
-// exactly since that's how they were generated — see arm/fr5wml_SOURCES.md /
-// arm/fr5_SOURCES.md / arm/fr20_SOURCES.md). Meshes are read from the
-// selected model's meshVisualDir (set at construction from modelRegistry).
-//
-// If VIAM_MODULE_ROOT is unset, logs a warning and returns an empty map
-// with a nil error rather than failing — 3D visualization is simply
-// unavailable in that environment (unit tests, developer workstations
-// without a real module install). A per-file read failure returns a
-// wrapped error.
-//
-// Results are cached on the struct after the first successful build; the
-// returned map is a shallow copy so callers can't mutate the cache.
+// glTF because the app's 3D viewer renders glTF, not PLY; keys are the URDF link names.
 func (s *fairinoArm) Get3DModels(ctx context.Context, extra map[string]interface{}) (map[string]*commonpb.Mesh, error) {
 	root := os.Getenv("VIAM_MODULE_ROOT")
 	if root == "" {
@@ -1143,8 +790,6 @@ func (s *fairinoArm) Get3DModels(ctx context.Context, extra map[string]interface
 	return cloneMeshMap(built), nil
 }
 
-// buildMeshMap reads every .glb under moduleRoot/meshVisualDir and keys the
-// raw bytes by filename minus extension.
 func buildMeshMap(moduleRoot, meshVisualDir string) (map[string]*commonpb.Mesh, error) {
 	dir := filepath.Join(moduleRoot, meshVisualDir)
 	entries, err := os.ReadDir(dir)
@@ -1172,9 +817,6 @@ func buildMeshMap(moduleRoot, meshVisualDir string) (map[string]*commonpb.Mesh, 
 	return out, nil
 }
 
-// cloneMeshMap returns a shallow copy of m (a fresh map sharing the same
-// *commonpb.Mesh values), so a caller mutating the returned map can't
-// corrupt the cached one.
 func cloneMeshMap(m map[string]*commonpb.Mesh) map[string]*commonpb.Mesh {
 	out := make(map[string]*commonpb.Mesh, len(m))
 	for k, v := range m {

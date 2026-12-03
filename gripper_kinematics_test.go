@@ -17,7 +17,6 @@ func TestMakeGripperModelDoF(t *testing.T) {
 
 func TestPositionToInputs(t *testing.T) {
 	half := gripperStrokeMM / 2
-	// inputs are [d, 2d]; d = percent/100 * half.
 	tests := []struct {
 		percent float64
 		wantD   float64
@@ -25,8 +24,8 @@ func TestPositionToInputs(t *testing.T) {
 		{0, 0},
 		{100, half},
 		{50, half / 2},
-		{-10, 0},    // clamp low
-		{150, half}, // clamp high
+		{-10, 0},
+		{150, half},
 	}
 	for _, tt := range tests {
 		in := positionToInputs(tt.percent, gripperStrokeMM)
@@ -48,8 +47,6 @@ func TestInputsToPercentRoundTrip(t *testing.T) {
 	}
 }
 
-// TestGripperFingersMove proves the fingers actually change pose between closed
-// and open — i.e. the model reflects position, which is the whole point.
 func TestGripperFingersMove(t *testing.T) {
 	m, err := makeGripperModel("g", gripperStrokeMM)
 	if err != nil {
@@ -68,7 +65,6 @@ func TestGripperFingersMove(t *testing.T) {
 		t.Fatalf("geometry count mismatch/empty: closed=%d open=%d", len(cg), len(og))
 	}
 
-	// Find a finger geometry and confirm its Y position differs by ~half stroke.
 	moved := false
 	for i := range cg {
 		if !strings_HasSuffix(cg[i].Label(), "finger") {

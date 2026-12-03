@@ -7,17 +7,12 @@ import (
 	"go.viam.com/rdk/logging"
 )
 
-// wantLinkNames maps each model to the 7 links in its URDF that carry a visual
-// mesh. Every model's URDF uses the vendor's descriptive link names.
-// Get3DModels keys meshes by these names.
 var wantLinkNames = map[string][]string{
 	ModelFR5WML: {"base_link", "shoulder_link", "upperarm_link", "forearm_link", "wrist1_link", "wrist2_link", "wrist3_link"},
 	ModelFR5:    {"base_link", "shoulder_link", "upperarm_link", "forearm_link", "wrist1_link", "wrist2_link", "wrist3_link"},
 	ModelFR20:   {"base_link", "shoulder_link", "upperarm_link", "forearm_link", "wrist1_link", "wrist2_link", "wrist3_link"},
 }
 
-// newTestArm builds a bare arm struct wired with the given model's visual-mesh
-// directory — enough to exercise Get3DModels without a full construction.
 func newTestArm(t *testing.T, model string) *fairinoArm {
 	t.Helper()
 	return &fairinoArm{
@@ -67,7 +62,6 @@ func TestGet3DModelsReturnsAllLinkMeshes(t *testing.T) {
 					t.Errorf("%s: mesh bytes too short (%d bytes) to be a valid glb", name, len(mesh.Mesh))
 					continue
 				}
-				// glTF binary files start with the magic 4-byte ASCII string "glTF".
 				if magic := string(mesh.Mesh[:4]); magic != "glTF" {
 					t.Errorf("%s: missing glTF magic header, got %q", name, magic)
 				}
@@ -96,8 +90,6 @@ func TestGet3DModelsCaches(t *testing.T) {
 		t.Errorf("cached call returned %d meshes, first call returned %d", len(second), len(first))
 	}
 
-	// The returned maps must be independent copies of the cache (cloneMeshMap) —
-	// mutating one must not affect the other or the cache itself.
 	for name := range first {
 		delete(first, name)
 		break

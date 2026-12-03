@@ -4,13 +4,7 @@ import (
 	"testing"
 )
 
-// formatMoveL must reproduce the field order/count of the manual's own
-// worked example (Table 2-6), using that example's exact values. The
-// expected string is re-derived at this module's own fixed %.4f precision
-// rather than pasted verbatim from the manual — the manual's own worked
-// examples use a variable number of decimals (e.g. "3.100", "100"), while
-// every float field here is always formatted to 4 decimals — so a literal
-// copy-paste would never match regardless of correctness.
+// The manual's MoveL example (Table 2-6), re-rendered at this module's fixed %.4f precision.
 func TestFormatMoveLMatchesManualValues(t *testing.T) {
 	p := moveLParams{
 		Joints:       [6]float64{3.580, -83.769, 132.494, -138.725, -90.000, 156.101},
@@ -42,8 +36,7 @@ func TestFormatMoveLMatchesManualValues(t *testing.T) {
 	}
 }
 
-// Same treatment for formatSetToolCoord against Table 5-3-1's example,
-// reformatted at our own %.4f precision.
+// The manual's SetToolCoord example (Table 5-3-1), re-rendered at %.4f.
 func TestFormatSetToolCoordMatchesManualValues(t *testing.T) {
 	got := formatSetToolCoord(0, [6]float64{3.1, 0, 2.1, 0, 1.1, 0}, 0, 0, 0)
 	want := "SetToolCoord(0,3.1000,0.0000,2.1000,0.0000,1.1000,0.0000,0,0,0,0)"
@@ -52,9 +45,7 @@ func TestFormatSetToolCoordMatchesManualValues(t *testing.T) {
 	}
 }
 
-// GetToolCoordWithID's reply is the same bare "x,y,z,rx,ry,rz" shape
-// GetForwardKin uses, so it reuses parsePose6 — confirm that against this
-// command's own worked example (Table 6-2-7).
+// The manual's GetToolCoordWithID reply example (Table 6-2-7).
 func TestParsePose6MatchesGetToolCoordWithIDExample(t *testing.T) {
 	got, err := parsePose6("0.000000,0.000000,136.000000,0.000000,0.000000,135.000000")
 	if err != nil {

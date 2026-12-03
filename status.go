@@ -1,15 +1,3 @@
-// Status feedback (TCP port 8083) reader for Fairino controllers.
-//
-// The controller pushes framed status data every feedback period (default
-// 100 ms). Unlike Dobot's fixed-size packets, Fairino frames are variable
-// length (header + count + LEN + payload + checksum), and TCP gives no
-// message boundaries, so extractFrames reassembles frames from the byte
-// stream and resynchronizes past corrupt data.
-//
-// Lifecycle mirrors viam-dobot's feedback.go: the reader runs in its own
-// goroutine, reconnects with exponential backoff, and publishes the most
-// recent valid frame behind a sync.RWMutex. On read/connect error the cached
-// frame is invalidated so callers see the failure instead of stale data.
 package viamfairino
 
 import (
@@ -35,8 +23,6 @@ const (
 	reconnectBackoffMin = 200 * time.Millisecond
 	reconnectBackoffMax = 5 * time.Second
 
-	// maxBufferLen caps the reassembly buffer; if it grows this large without
-	// yielding a frame the stream is hopelessly corrupt and is dropped
 	maxBufferLen = 64 * 1024
 )
 
@@ -48,7 +34,7 @@ type statusClient struct {
 	mu    sync.RWMutex
 	frame statusFrame
 	have  bool
-	err   error // last connection error, cleared on successful parse
+	err   error
 
 	cancelFn context.CancelFunc
 	doneCh   chan struct{}
@@ -58,7 +44,6 @@ func newStatusClient(host string, port int, logger logging.Logger) *statusClient
 	return &statusClient{host: host, port: port, logger: logger}
 }
 
-// start launches the background reader. ctx controls overall lifetime.
 func (c *statusClient) start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	c.cancelFn = cancel
@@ -75,7 +60,6 @@ func (c *statusClient) stop() {
 	}
 }
 
-// latest returns a snapshot of the last valid frame and whether one is live.
 func (c *statusClient) latest() (statusFrame, bool, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -132,8 +116,6 @@ func (c *statusClient) readLoop(ctx context.Context, conn net.Conn) {
 	var buffer []byte
 	loggedLen := false
 
-	// Dropped frames are acceptable (the next frame supersedes anyway) but should be
-	// visible, so a CNT jump logs a warning.
 	var lastCount uint8
 	haveLast := false
 
@@ -180,8 +162,7 @@ func (c *statusClient) readLoop(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// recordError marks the connection as failed and invalidates the cached frame
-// so callers don't keep treating the last good frame as live state.
+// Drops the cached frame so callers don't treat the last good one as live state.
 func (c *statusClient) recordError(err error) {
 	c.mu.Lock()
 	c.err = err
@@ -194,8 +175,7 @@ func extractFrames(buf []byte) (frames [][]byte, rest []byte) {
 	for {
 		idx := bytes.Index(buf, header)
 		if idx == -1 {
-			// Keep a trailing 0x5A: it may be the first half of a header
-			// split across reads.
+			// A trailing 0x5A may be the first half of a header split across reads.
 			if len(buf) > 0 && buf[len(buf)-1] == frameHeaderByte {
 				return frames, buf[len(buf)-1:]
 			}
@@ -207,7 +187,6 @@ func extractFrames(buf []byte) (frames [][]byte, rest []byte) {
 		}
 		dataLen := int(binary.LittleEndian.Uint16(buf[frameHeaderLen+frameCountLen:]))
 		if dataLen > maxFrameDataLen {
-			// Corrupt length — this wasn't a real header. Skip it and rescan.
 			buf = buf[frameHeaderLen:]
 			continue
 		}
@@ -226,7 +205,7 @@ func extractFrames(buf []byte) (frames [][]byte, rest []byte) {
 	}
 }
 
-// sumChecksum is the uint16 sum of all bytes (manual Table 2-1, Sum Check).
+// manual Table 2-1, Sum Check
 func sumChecksum(data []byte) uint16 {
 	var sum uint16
 	for _, b := range data {
@@ -246,23 +225,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Shared status clients
-//
-// The controller tolerates only one client on the status port at a time. On
-// real hardware a second connection attempt hangs while one is live, and even
-// after a client disconnects the controller never completes the close — the
-// socket sits in FIN_WAIT_2 and blocks the next connection for the better part
-// of a minute.
-//
-// That makes an independent status connection per resource unusable: an arm and
-// a gripper on the same controller would fight over the single slot, and
-// whichever lost would report a dead status feed. So resources share one reader
-// per host:port, reference-counted, started on the first acquire and stopped on
-// the last release. One connection, one reader goroutine, every resource
-// reading the same frames.
-// ---------------------------------------------------------------------------
-
+// Shared per host:port: the status port serves one client at a time, and a closed socket sits in FIN_WAIT_2 blocking reconnects for up to a minute.
 var (
 	sharedStatusMu      sync.Mutex
 	sharedStatusClients = map[string]*sharedStatusEntry{}
@@ -273,8 +236,6 @@ type sharedStatusEntry struct {
 	refs   int
 }
 
-// acquireStatusClient returns the shared reader for host:port, starting it on
-// first use. Every acquire must be paired with a releaseStatusClient.
 func acquireStatusClient(ctx context.Context, host string, port int, logger logging.Logger) *statusClient {
 	key := net.JoinHostPort(host, strconv.Itoa(port))
 
@@ -286,8 +247,7 @@ func acquireStatusClient(ctx context.Context, host string, port int, logger logg
 		logger.Debugw("reusing shared status client", "addr", key, "refs", e.refs)
 		return e.client
 	}
-	// The reader outlives the acquiring resource's construction context, so it
-	// gets a background context; releaseStatusClient is what stops it.
+	// Outlives the acquiring resource's ctx; releaseStatusClient stops it.
 	c := newStatusClient(host, port, logger)
 	c.start(context.Background())
 	sharedStatusClients[key] = &sharedStatusEntry{client: c, refs: 1}
@@ -295,8 +255,6 @@ func acquireStatusClient(ctx context.Context, host string, port int, logger logg
 	return c
 }
 
-// releaseStatusClient drops one reference to the shared reader for host:port,
-// stopping it when the last resource using it goes away.
 func releaseStatusClient(host string, port int) {
 	key := net.JoinHostPort(host, strconv.Itoa(port))
 

@@ -7,20 +7,17 @@ import (
 	"testing"
 )
 
-// Test values chosen to avoid 0x5A ('Z') byte pairs appearing in the payload
-// except where a test plants them deliberately.
+// Chosen so no 0x5A5A (frame header) byte pair appears unless a test plants one.
 var (
 	testJoints  = [6]float64{1.5, -30.25, 90, 0.001, -179.99, 45.5}
 	testTCP     = [6]float64{300.5, -120.75, 450, 12.5, -90, 179}
 	testTorques = [6]float64{0.5, 12.25, -3.75, 0, 1.125, -0.25}
 )
 
-// buildTestPayload constructs a minStatusPayloadLen-byte payload with known
-// values in every Phase 1 field.
 func buildTestPayload() []byte {
 	p := make([]byte, minStatusPayloadLen)
 	p[offProgramState] = programStateRun
-	p[offErrorCode] = 3 // collision failure
+	p[offErrorCode] = 3
 	p[offRobotMode] = robotModeManual
 	for i := 0; i < 6; i++ {
 		binary.LittleEndian.PutUint64(p[offJointPos+i*8:], math.Float64bits(testJoints[i]))
@@ -36,7 +33,6 @@ func buildTestPayload() []byte {
 	return p
 }
 
-// buildFrame wraps a payload in the 8083 wire framing with a valid checksum.
 func buildFrame(cnt byte, payload []byte) []byte {
 	f := []byte{frameHeaderByte, frameHeaderByte, cnt, 0, 0}
 	binary.LittleEndian.PutUint16(f[frameHeaderLen+frameCountLen:], uint16(len(payload)))
@@ -117,8 +113,6 @@ func TestExtractFramesGarbagePrefix(t *testing.T) {
 	}
 }
 
-// TestExtractFramesSplitReads feeds two frames one byte at a time (the worst
-// case: every boundary, including mid-header, is split across reads).
 func TestExtractFramesSplitReads(t *testing.T) {
 	f1 := buildFrame(1, buildTestPayload())
 	f2 := buildFrame(2, buildTestPayload())
@@ -140,11 +134,9 @@ func TestExtractFramesSplitReads(t *testing.T) {
 	}
 }
 
-// TestExtractFramesChecksumReject corrupts frame 1 and checks that frame 2 in
-// the same buffer still parses — i.e. resync recovers past the bad frame.
 func TestExtractFramesChecksumReject(t *testing.T) {
 	f1 := buildFrame(1, buildTestPayload())
-	f1[frameOverheadLen+10] ^= 0xFF // corrupt a payload byte; checksum now fails
+	f1[frameOverheadLen+10] ^= 0xFF
 	f2 := buildFrame(2, buildTestPayload())
 	frames, rest := extractFrames(append(f1, f2...))
 	if len(frames) != 1 {
@@ -158,9 +150,6 @@ func TestExtractFramesChecksumReject(t *testing.T) {
 	}
 }
 
-// TestExtractFramesHeaderInPayload starts the buffer mid-frame (the real
-// header was missed) with 0x5A5A bytes inside the visible payload, followed
-// by a valid frame. The false header's garbage LEN must not derail resync.
 func TestExtractFramesHeaderInPayload(t *testing.T) {
 	payload := buildTestPayload()
 	copy(payload[offProgramName:], "ZZfake") // 'Z' == 0x5A → false header
@@ -177,11 +166,9 @@ func TestExtractFramesHeaderInPayload(t *testing.T) {
 	}
 }
 
-// TestExtractFramesCorruptLen plants a false header whose LEN field exceeds
-// maxFrameDataLen; extraction must skip it rather than wait forever for
-// bytes that will never come.
+// An oversized LEN must be skipped rather than waited on forever.
 func TestExtractFramesCorruptLen(t *testing.T) {
-	bad := []byte{frameHeaderByte, frameHeaderByte, 0x00, 0xFF, 0xFF} // LEN = 65535
+	bad := []byte{frameHeaderByte, frameHeaderByte, 0x00, 0xFF, 0xFF}
 	f := buildFrame(1, buildTestPayload())
 	frames, rest := extractFrames(append(bad, f...))
 	if len(frames) != 1 || !bytes.Equal(frames[0], f) {
@@ -192,9 +179,7 @@ func TestExtractFramesCorruptLen(t *testing.T) {
 	}
 }
 
-// TestExtractFramesTrailingHeaderByte checks that a lone 0x5A at the end of
-// the buffer is kept — it may be the first half of a header split across
-// reads.
+// A trailing 0x5A may be the first half of a header split across reads.
 func TestExtractFramesTrailingHeaderByte(t *testing.T) {
 	f := buildFrame(1, buildTestPayload())
 	frames, rest := extractFrames(append(f, frameHeaderByte))
@@ -207,7 +192,6 @@ func TestExtractFramesTrailingHeaderByte(t *testing.T) {
 }
 
 func TestSumChecksumMatchesTestPy(t *testing.T) {
-	// Same definition as test.py's calc_checksum: sum of bytes & 0xFFFF.
 	data := []byte{0x5A, 0x5A, 0xFF, 0x01, 0x02}
 	want := uint16((0x5A + 0x5A + 0xFF + 0x01 + 0x02) & 0xFFFF)
 	if got := sumChecksum(data); got != want {
