@@ -14,7 +14,11 @@
 //
 //	gripper status               live gripper state from the 8083 status feed
 //	gripper config               configured company/device/software
+//	gripper diag                 controller gripper config, error code and status
 //	gripper activate             reset + activate + wait
+//	gripper reset                same as activate
+//	gripper deactivate           ActGripper 0 (reset)
+//	gripper setconfig <company> <device>  record the gripper model on the controller
 //	gripper open                 open (MoveGripper to open position)
 //	gripper close                close (MoveGripper to grab position)
 //	gripper move <pos 0-100>     move to an explicit position

@@ -191,7 +191,7 @@ func TestExtractFramesTrailingHeaderByte(t *testing.T) {
 	}
 }
 
-func TestSumChecksumMatchesTestPy(t *testing.T) {
+func TestSumChecksum(t *testing.T) {
 	data := []byte{0x5A, 0x5A, 0xFF, 0x01, 0x02}
 	want := uint16((0x5A + 0x5A + 0xFF + 0x01 + 0x02) & 0xFFFF)
 	if got := sumChecksum(data); got != want {
