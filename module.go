@@ -114,6 +114,8 @@ type fairinoArm struct {
 	cmd    *commandClient
 	opMgr  *operation.SingleOperationManager
 
+	moveToPosOps *operation.SingleOperationManager
+
 	cancelCtx  context.Context
 	cancelFunc func()
 }
@@ -206,6 +208,7 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		status:        acquireStatusClient(ctx, host, statusPort, logger),
 		cmd:           cmd,
 		opMgr:         operation.NewSingleOperationManager(),
+		moveToPosOps:  operation.NewSingleOperationManager(),
 		cancelCtx:     cancelCtx,
 		cancelFunc:    cancelFunc,
 	}
@@ -261,6 +264,10 @@ func (s *fairinoArm) CurrentInputs(ctx context.Context) ([]referenceframe.Input,
 
 // TODO: robot_motion_done may not reflect pendant/drag-mode motion; unverified on hardware.
 func (s *fairinoArm) IsMoving(ctx context.Context) (bool, error) {
+	// robot_motion_done lags a freshly sent move.
+	if s.opMgr.OpRunning() {
+		return true, nil
+	}
 	fr, ok, err := s.status.latest()
 	if !ok {
 		if err == nil {
@@ -492,9 +499,7 @@ completed:
 		select {
 		case <-ctx.Done():
 			s.logger.Debugw("waitForMotionComplete: ctx cancelled, sending STOP", "elapsed", time.Since(pollStart), "ctx_err", ctx.Err())
-			stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = s.cmd.stop(stopCtx)
-			cancelStop()
+			s.stopAfterFailure(ctx)
 			return ctx.Err()
 		case <-time.After(motionPollInterval):
 		}
@@ -630,12 +635,78 @@ func (s *fairinoArm) waitForCartesianMotionDone(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = s.cmd.stop(stopCtx)
-			cancelStop()
+			s.stopAfterFailure(ctx)
 			return ctx.Err()
 		case <-time.After(motionPollInterval):
 		}
+	}
+}
+
+func (s *fairinoArm) stopAfterFailure(ctx context.Context) {
+	if err := s.cmd.stop(ctx); err != nil {
+		s.logger.Errorw("STOP failed; the arm may still be moving", "err", err)
+	}
+}
+
+const (
+	stopRestTimeout  = 3 * time.Second
+	restFrames       = 3
+	restToleranceDeg = 0.05
+)
+
+var (
+	errRestNotConfirmed = errors.New("STOP acknowledged but the arm was not confirmed at rest")
+	errArmStillMoving   = errors.New("STOP acknowledged but the arm is still moving")
+)
+
+// Only new frames count: the feed updates slower than this polls, so a repeated frame would look still.
+func (s *fairinoArm) waitForRest(ctx context.Context) error {
+	restCtx, cancel := context.WithTimeout(ctx, stopRestTimeout)
+	defer cancel()
+	var (
+		prev        *statusFrame
+		stillFrames int
+		moving      bool
+		feedErr     error
+	)
+	for {
+		select {
+		case <-restCtx.Done():
+			return restTimeoutErr(ctx, feedErr, moving)
+		case <-time.After(motionPollInterval):
+		}
+		fr, ok, err := s.status.latest()
+		feedErr = err
+		if !ok || (prev != nil && fr.FrameCount == prev.FrameCount) {
+			continue
+		}
+		if prev == nil {
+			prev = &fr
+			continue
+		}
+		moving = !jointsCloseDeg(fr.JointDegs, prev.JointDegs, restToleranceDeg)
+		prev = &fr
+		if moving {
+			stillFrames = 0
+			continue
+		}
+		stillFrames++
+		if stillFrames >= restFrames {
+			return nil
+		}
+	}
+}
+
+func restTimeoutErr(ctx context.Context, feedErr error, moving bool) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("%w: the caller stopped waiting: %w", errRestNotConfirmed, ctx.Err())
+	case feedErr != nil:
+		return fmt.Errorf("%w within %v; status feed error: %w", errRestNotConfirmed, stopRestTimeout, feedErr)
+	case moving:
+		return fmt.Errorf("%w %v later", errArmStillMoving, stopRestTimeout)
+	default:
+		return fmt.Errorf("%w within %v", errRestNotConfirmed, stopRestTimeout)
 	}
 }
 
@@ -666,8 +737,6 @@ func (s *fairinoArm) Close(context.Context) error {
 	return nil
 }
 
-var errPhase2 = errors.New("not implemented yet; motion via the command port is planned but not yet built for this method")
-
 // TODO: decide FK vs the controller's tl_cur_pos; tl_cur_pos's Euler convention is unconfirmed.
 func (s *fairinoArm) EndPosition(ctx context.Context, extra map[string]interface{}) (spatialmath.Pose, error) {
 	inputs, err := s.CurrentInputs(ctx)
@@ -683,7 +752,8 @@ func (s *fairinoArm) MoveToPosition(ctx context.Context, pose spatialmath.Pose, 
 	if s.motion == nil {
 		return errors.New("fairino cannot do MoveToPosition without a motion service available (see MoveToPosition's doc comment)")
 	}
-	ctx, done := s.opMgr.New(ctx)
+	// Not opMgr: the plan runs through GoToInputs, which takes opMgr and would cancel this call.
+	ctx, done := s.moveToPosOps.New(ctx)
 	defer done()
 	_, err := s.motion.Move(ctx, motion.MoveReq{
 		ComponentName: s.Name().Name,
@@ -695,12 +765,17 @@ func (s *fairinoArm) MoveToPosition(ctx context.Context, pose spatialmath.Pose, 
 // options is ignored; speed comes only from Config.JointSpeedPercent.
 // Blending also applies to motion-service plans; see README for the cut-corner caveat.
 func (s *fairinoArm) MoveThroughJointPositions(ctx context.Context, positions [][]referenceframe.Input, options *arm.MoveOptions, extra map[string]interface{}) error {
+	ctx, done := s.opMgr.New(ctx)
+	defer done()
 	for i, goal := range positions {
 		blendT := float64(blendTBlocking)
 		if s.cfg.BlendTimeMs > 0 && i < len(positions)-1 {
 			blendT = float64(s.cfg.BlendTimeMs)
 		}
 		if err := s.moveToJointPositionsOnce(ctx, goal, blendT); err != nil {
+			if i > 0 && s.cfg.BlendTimeMs > 0 {
+				s.stopAfterFailure(ctx)
+			}
 			return fmt.Errorf("waypoint %d/%d: %w", i+1, len(positions), err)
 		}
 	}
@@ -713,7 +788,25 @@ func (s *fairinoArm) GoToInputs(ctx context.Context, inputSteps ...[]referencefr
 }
 
 func (s *fairinoArm) Stop(ctx context.Context, extra map[string]interface{}) error {
-	return errPhase2
+	// Both slots stay held until the arm is at rest, so a new move waits for the stop. Contexts
+	// unused: that move mustn't cancel the stop, and opMgr.New would no-op on moveToPosOps.New's.
+	_, donePlanning := s.moveToPosOps.New(ctx)
+	defer donePlanning()
+	_, done := s.opMgr.New(ctx)
+	defer done()
+	// Needed even though a move cancelled above sends its own STOP: that STOP's failure is
+	// only logged, and Stop must still halt motion this instance didn't start.
+	if err := s.cmd.stop(ctx); err != nil {
+		return err
+	}
+	if err := s.waitForRest(ctx); err != nil {
+		if errors.Is(err, errArmStillMoving) {
+			return err
+		}
+		// Nothing shows the arm moving; over gRPC an error here would look like STOP failing.
+		s.logger.Warnw("STOP acknowledged but the arm was not confirmed at rest", "err", err)
+	}
+	return nil
 }
 
 func (s *fairinoArm) MoveThroughJointPositionsStreamed(

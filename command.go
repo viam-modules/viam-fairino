@@ -17,12 +17,14 @@ import (
 	"time"
 
 	"go.viam.com/rdk/logging"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
 	cmdDialTimeout  = 5 * time.Second
 	cmdWriteTimeout = 5 * time.Second
 	cmdReadTimeout  = 10 * time.Second
+	stopAckTimeout  = 2 * time.Second
 
 	cmdMaxFrameLen = 4096
 )
@@ -33,7 +35,7 @@ type commandClient struct {
 	logger logging.Logger
 
 	// One request in flight: the port is a single stream with no per-request multiplexing.
-	mu sync.Mutex
+	reqSem *semaphore.Weighted
 
 	connMu sync.RWMutex
 	conn   net.Conn
@@ -43,7 +45,7 @@ type commandClient struct {
 }
 
 func newCommandClient(host string, port int, logger logging.Logger) *commandClient {
-	return &commandClient{host: host, port: port, logger: logger}
+	return &commandClient{host: host, port: port, logger: logger, reqSem: semaphore.NewWeighted(1)}
 }
 
 // The command port accepts very few connections, so the arm and gripper share one client per host:port.
@@ -127,10 +129,18 @@ func (c *commandClient) close() error {
 	return nil
 }
 
-func (c *commandClient) send(ctx context.Context, cmdID int, data string) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// errConnDropped means the connection was closed, so the next send redials.
+var errConnDropped = errors.New("command connection dropped")
 
+func (c *commandClient) send(ctx context.Context, cmdID int, data string) (string, error) {
+	if err := c.reqSem.Acquire(ctx, 1); err != nil {
+		return "", err
+	}
+	defer c.reqSem.Release(1)
+	return c.sendLocked(ctx, cmdID, data)
+}
+
+func (c *commandClient) sendLocked(ctx context.Context, cmdID int, data string) (string, error) {
 	c.connMu.RLock()
 	conn := c.conn
 	c.connMu.RUnlock()
@@ -159,7 +169,7 @@ func (c *commandClient) send(ctx context.Context, cmdID int, data string) (strin
 	if _, err := conn.Write([]byte(frame)); err != nil {
 		c.logger.Debugw("command port: write failed", "cnt", reqCnt, "cmd_id", cmdID, "err", err)
 		_ = c.close()
-		return "", fmt.Errorf("command write %q: %w", data, err)
+		return "", fmt.Errorf("command write %q: %w: %w", data, errConnDropped, err)
 	}
 
 	c.connMu.RLock()
@@ -169,7 +179,7 @@ func (c *commandClient) send(ctx context.Context, cmdID int, data string) (strin
 	if err != nil {
 		c.logger.Debugw("command port: read failed", "cnt", reqCnt, "cmd_id", cmdID, "elapsed", time.Since(sendStart), "err", err)
 		_ = c.close()
-		return "", fmt.Errorf("command read response to %q: %w", data, err)
+		return "", fmt.Errorf("command read response to %q: %w: %w", data, errConnDropped, err)
 	}
 	c.logger.Debugw("command port: received raw frame", "cnt", reqCnt, "cmd_id", cmdID, "raw", string(raw), "elapsed", time.Since(sendStart))
 
@@ -508,7 +518,19 @@ func axisOffset(axis string, degrees float64) (dtRx, dtRy, dtRz float64, err err
 
 func (c *commandClient) stop(ctx context.Context) error {
 	c.logger.Debugw("stop: sending STOP")
-	resp, err := c.send(ctx, cmdIDStop, "STOP")
+	// Its own deadline, so a cancelled caller can't keep STOP from going out.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopAckTimeout)
+	defer cancel()
+	// Held across both attempts so a queued command can't go out between them.
+	if err := c.reqSem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.reqSem.Release(1)
+	resp, err := c.sendLocked(ctx, cmdIDStop, "STOP")
+	if errors.Is(err, errConnDropped) && ctx.Err() == nil {
+		c.logger.Warnw("STOP failed on a dead connection; retrying on a fresh one", "err", err)
+		resp, err = c.sendLocked(ctx, cmdIDStop, "STOP")
+	}
 	if err != nil {
 		c.logger.Debugw("stop: send failed", "err", err)
 		return err
