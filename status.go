@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/logging"
+	"go.viam.com/utils"
 )
 
 const (
@@ -99,7 +100,7 @@ func (c *statusClient) run(ctx context.Context) {
 		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(c.host, strconv.Itoa(c.port)))
 		if err != nil {
 			c.recordError(fmt.Errorf("status port dial: %w", err))
-			if !sleepCtx(ctx, backoff) {
+			if !utils.SelectContextOrWait(ctx, backoff) {
 				return
 			}
 			backoff = min(backoff*2, reconnectBackoffMax)
@@ -212,17 +213,6 @@ func sumChecksum(data []byte) uint16 {
 		sum += uint16(b)
 	}
 	return sum
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
 }
 
 // Shared per host:port: the status port serves one client at a time, and a closed socket sits in FIN_WAIT_2 blocking reconnects for up to a minute.
