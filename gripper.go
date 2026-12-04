@@ -11,7 +11,6 @@ import (
 
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -93,7 +92,6 @@ type fairinoGripper struct {
 	host   string
 	cmd    *commandClient
 	status *statusClient
-	opMgr  *operation.SingleOperationManager
 
 	model    referenceframe.Model
 	strokeMM float64
@@ -110,8 +108,17 @@ type fairinoGripper struct {
 
 	deprecatedOnce sync.Once
 
-	// Counted before opMgr.New so IsMoving has no false gap during a supersede.
+	// Counted from entry so IsMoving has no false gap during a supersede.
 	movesInFlight atomic.Int32
+	// Taken at entry so an older waiting call can never preempt or send after a newer one.
+	moveSeq atomic.Uint64
+	moveMu  sync.Mutex
+	curMove *gripperMove
+}
+
+type gripperMove struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func newFairinoGripper(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (gripper.Gripper, error) {
@@ -143,7 +150,6 @@ func NewFairinoGripper(ctx context.Context, name resource.Name, conf *GripperCon
 		// Shared with the arm: 8080 accepts very few connections and 8083 only one client.
 		cmd:          acquireCommandClient(host, commandPort, logger),
 		status:       acquireStatusClient(ctx, host, statusPort, logger),
-		opMgr:        operation.NewSingleOperationManager(),
 		model:        model,
 		strokeMM:     strokeMM,
 		speed:        valueOr(conf.SpeedPercent, 50),
@@ -257,13 +263,19 @@ func (g *fairinoGripper) waitForGripperMove(ctx context.Context, pos int, sentAt
 }
 
 func (g *fairinoGripper) Open(ctx context.Context, extra map[string]any) error {
-	ctx, done := g.startMove(ctx)
+	ctx, done, err := g.startMove(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 	return g.moveGripper(ctx, g.openPos)
 }
 
 func (g *fairinoGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	ctx, done := g.startMove(ctx)
+	ctx, done, err := g.startMove(ctx)
+	if err != nil {
+		return false, err
+	}
 	defer done()
 	if err := g.moveGripper(ctx, g.grabPos); err != nil {
 		return false, err
@@ -285,7 +297,10 @@ func (g *fairinoGripper) SetPercentOpen(ctx context.Context, percentOpen float64
 }
 
 func (g *fairinoGripper) moveTo(ctx context.Context, pos int) error {
-	ctx, done := g.startMove(ctx)
+	ctx, done, err := g.startMove(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 	return g.moveGripper(ctx, pos)
 }
@@ -338,13 +353,41 @@ func (g *fairinoGripper) gripperFrame(ctx context.Context) (statusFrame, error) 
 	return fr, nil
 }
 
-func (g *fairinoGripper) startMove(ctx context.Context) (context.Context, func()) {
+func (g *fairinoGripper) startMove(ctx context.Context) (context.Context, func(), error) {
 	g.movesInFlight.Add(1)
-	ctx, done := g.opMgr.New(ctx)
-	return ctx, func() {
-		done()
+	seq := g.moveSeq.Add(1)
+	g.moveMu.Lock()
+	if g.moveSeq.Load() != seq {
+		g.moveMu.Unlock()
+		g.movesInFlight.Add(-1)
+		return nil, nil, context.Canceled
+	}
+	prev := g.curMove
+	ctx, cancel := context.WithCancel(ctx)
+	op := &gripperMove{cancel: cancel, done: make(chan struct{})}
+	g.curMove = op
+	g.moveMu.Unlock()
+
+	finish := func() {
+		cancel()
+		g.moveMu.Lock()
+		if g.curMove == op {
+			g.curMove = nil
+		}
+		g.moveMu.Unlock()
+		close(op.done)
 		g.movesInFlight.Add(-1)
 	}
+	if prev != nil {
+		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-ctx.Done():
+			finish()
+			return nil, nil, ctx.Err()
+		}
+	}
+	return ctx, finish, nil
 }
 
 func (g *fairinoGripper) IsMoving(ctx context.Context) (bool, error) {
@@ -357,8 +400,20 @@ func (g *fairinoGripper) IsMoving(ctx context.Context) (bool, error) {
 
 // The controller has no gripper stop command; this cancels the in-flight call, not the motion.
 func (g *fairinoGripper) Stop(ctx context.Context, extra map[string]any) error {
-	g.opMgr.CancelRunning(ctx)
-	return nil
+	g.moveSeq.Add(1)
+	g.moveMu.Lock()
+	op := g.curMove
+	g.moveMu.Unlock()
+	if op == nil {
+		return nil
+	}
+	op.cancel()
+	select {
+	case <-op.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (g *fairinoGripper) Geometries(ctx context.Context, extra map[string]any) ([]spatialmath.Geometry, error) {
@@ -386,7 +441,10 @@ func (g *fairinoGripper) CurrentInputs(ctx context.Context) ([]referenceframe.In
 }
 
 func (g *fairinoGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
-	ctx, done := g.startMove(ctx)
+	ctx, done, err := g.startMove(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 	for _, in := range inputs {
 		if err := g.moveGripper(ctx, int(inputsToPercent(in, g.strokeMM))); err != nil {
@@ -426,8 +484,7 @@ func (g *fairinoGripper) Close(ctx context.Context) error {
 }
 
 // DoCommand runs the gripper's bring-up and diagnostic commands.
-//
-// Deprecated: the "move" command will be removed in a future release; use SetPercentOpen and PercentOpen.
+// The "move" command is deprecated and will be removed in a future release; use SetPercentOpen and PercentOpen instead.
 func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	command, _ := cmd["command"].(string)
 	switch command {
@@ -478,10 +535,7 @@ func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map
 		}
 		return map[string]any{"ok": true}, nil
 	case "move":
-		g.deprecatedOnce.Do(func() {
-			g.logger.CWarnf(ctx, "DoCommand %q is deprecated and will be removed in a future release; "+
-				"use the gripper API's SetPercentOpen and GetPercentOpen instead", command)
-		})
+		g.deprecatedOnce.Do(func() { g.logger.CWarn(ctx, moveDeprecation) })
 		pos := intFromCmd(cmd, "position")
 		g.speedForceMu.Lock()
 		if s := intFromCmd(cmd, "speed"); s > 0 {
@@ -494,11 +548,14 @@ func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map
 		if err := g.moveTo(ctx, pos); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "position": pos}, nil
+		return map[string]any{"ok": true, "position": pos, "deprecated": moveDeprecation}, nil
 	default:
 		return nil, fmt.Errorf("unknown command %q (supported: gripper_config, software_version, status, activate, deactivate, set_config, move)", command)
 	}
 }
+
+const moveDeprecation = `DoCommand "move" is deprecated and will be removed in a future release; ` +
+	`use the gripper API's SetPercentOpen and GetPercentOpen instead`
 
 func valueOr(v, def int) int {
 	if v == 0 {

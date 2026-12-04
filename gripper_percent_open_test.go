@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -303,7 +304,7 @@ func TestMoveDoCommandSendsSameFrameAsSetPercentOpen(t *testing.T) {
 		if got := lastMoveGripperFrame(t, f); got != want {
 			t.Errorf("p=%v: move sent %q, SetPercentOpen sent %q", p, got, want)
 		}
-		if resp["ok"] != true || resp["position"] != int(100*p) {
+		if resp["ok"] != true || resp["position"] != int(100*p) || len(resp) != 3 {
 			t.Errorf("p=%v: response %v", p, resp)
 		}
 	}
@@ -325,6 +326,112 @@ func TestMoveDoCommandWarnsOncePerInstance(t *testing.T) {
 		}
 		if !strings.Contains(warnings[0].Message, `"move"`) {
 			t.Errorf("warning does not name the key: %q", warnings[0].Message)
+		}
+	}
+}
+
+func waitEntered(t *testing.T, g *fairinoGripper, n uint64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for g.moveSeq.Load() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d moves entered, want %d", g.moveSeq.Load(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestOlderWaitingMoveDoesNotOverwriteNewer(t *testing.T) {
+	g, f := newSimGripper(t, 50, 5, -1)
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.holdGripper = hold
+	f.mu.Unlock()
+
+	errA, errB, errC := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 1, nil) }()
+	f.waitFor(t, cmdIDMoveGripper)
+	waitEntered(t, g, 1)
+	go func() { errB <- g.SetPercentOpen(context.Background(), 0, nil) }()
+	waitEntered(t, g, 2)
+	go func() { errC <- g.SetPercentOpen(context.Background(), 0.3, nil) }()
+	waitEntered(t, g, 3)
+	close(hold)
+
+	if err := waitErr(t, errA); !errors.Is(err, context.Canceled) {
+		t.Errorf("A returned %v, want context.Canceled", err)
+	}
+	if err := waitErr(t, errB); !errors.Is(err, context.Canceled) {
+		t.Errorf("B returned %v, want context.Canceled", err)
+	}
+	if err := waitErr(t, errC); err != nil {
+		t.Errorf("C returned %v", err)
+	}
+	if got := lastMoveGripperTarget(t, f); got != 30 {
+		t.Errorf("last commanded target %d, want C's 30", got)
+	}
+	for _, data := range func() []string { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.data) }() {
+		if strings.HasPrefix(data, "MoveGripper(") && moveGripperPos(data) == 0 {
+			t.Errorf("B's stale target was sent: %q", data)
+		}
+	}
+	waitNotMoving(t, g)
+}
+
+func TestConcurrentBurstLastEnteredWins(t *testing.T) {
+	g, f := newSimGripper(t, 100, 5, -1)
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.holdGripper = hold
+	f.mu.Unlock()
+
+	errA := make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 0, nil) }()
+	f.waitFor(t, cmdIDMoveGripper)
+	waitEntered(t, g, 1)
+
+	const n = 50
+	errs := make(chan error, n)
+	for i := range n {
+		go func() { errs <- g.SetPercentOpen(context.Background(), float64(i+1)/100, nil) }()
+		waitEntered(t, g, uint64(i+2))
+	}
+	close(hold)
+
+	_ = waitErr(t, errA)
+	for range n {
+		if err := waitErr(t, errs); err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("call returned %v", err)
+		}
+	}
+	if got := lastMoveGripperTarget(t, f); got != n {
+		t.Errorf("last commanded target %d, want the last-entered call's %d", got, n)
+	}
+	waitNotMoving(t, g)
+}
+
+func TestMoveDoCommandResponseCarriesDeprecation(t *testing.T) {
+	g, _ := newSimGripper(t, 0, 10, -1)
+	for i := range 2 {
+		resp, err := g.DoCommand(context.Background(), map[string]any{"command": "move", "position": 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, _ := resp["deprecated"].(string)
+		if !strings.Contains(msg, "will be removed") || !strings.Contains(msg, `"move"`) {
+			t.Errorf("call %d: deprecated = %q", i, msg)
+		}
+		if resp["ok"] != true || resp["position"] != 0 {
+			t.Errorf("call %d: response %v", i, resp)
+		}
+	}
+	for _, command := range []string{"status", "activate", "deactivate", "set_config"} {
+		resp, err := g.DoCommand(context.Background(), map[string]any{"command": command})
+		if err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+		if _, ok := resp["deprecated"]; ok {
+			t.Errorf("%s response carries the deprecation", command)
 		}
 	}
 }
@@ -407,7 +514,7 @@ func TestIsMovingClearsAfterStopAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = waitErr(t, errCh)
-	if g.opMgr.OpRunning() {
+	if g.movesInFlight.Load() != 0 {
 		t.Error("operation still registered after Stop")
 	}
 	waitNotMoving(t, g)
@@ -419,7 +526,7 @@ func TestIsMovingClearsAfterStopAndCancel(t *testing.T) {
 	}
 	cancel()
 	_ = waitErr(t, errCh)
-	if g.opMgr.OpRunning() {
+	if g.movesInFlight.Load() != 0 {
 		t.Error("operation still registered after ctx cancel")
 	}
 	waitNotMoving(t, g)
