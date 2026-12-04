@@ -4,7 +4,9 @@ package viamfairino
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
@@ -64,6 +66,9 @@ func (cfg *GripperConfig) Validate(path string) ([]string, []string, error) {
 			return nil, nil, fmt.Errorf("%s: %s must be between 0 and 100, got %d", path, name, *p)
 		}
 	}
+	if ptrOr(cfg.OpenPosition, 100) == ptrOr(cfg.GrabPosition, 0) {
+		return nil, nil, fmt.Errorf("%s: open_position and grab_position must differ", path)
+	}
 	return nil, nil, nil
 }
 
@@ -75,7 +80,10 @@ const errcodeGripperMove = 73
 
 const moveAckMargin = 5 * time.Second
 
-const gripperSettleTimeout = 2 * time.Second
+// A move to where the fingers already are, or onto a part they already touch, never reports moving.
+const gripperStartGrace = time.Second
+
+const gripperTargetTolerance = 2
 
 type fairinoGripper struct {
 	resource.AlwaysRebuild
@@ -98,6 +106,11 @@ type fairinoGripper struct {
 	activateWait time.Duration
 
 	actMu sync.Mutex
+
+	deprecatedOnce sync.Once
+
+	// Counts motion calls from entry, so IsMoving has no false gap while one supersedes another.
+	movesInFlight atomic.Int32
 }
 
 func newFairinoGripper(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (gripper.Gripper, error) {
@@ -202,37 +215,57 @@ func (g *fairinoGripper) moveGripper(ctx context.Context, pos int) error {
 }
 
 func (g *fairinoGripper) moveGripperOnce(ctx context.Context, pos int) error {
-	// The ack waits for the fingers to stop, which can outlast the command client's 10s read timeout.
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(g.maxTime)*time.Millisecond+moveAckMargin)
-		defer cancel()
-	}
-	return g.cmd.moveGripper(ctx, moveGripperParams{
+	sentAt := time.Now()
+	if err := g.cmd.moveGripper(ctx, moveGripperParams{
 		Index:   gripperIndex,
 		Pos:     pos,
 		Vel:     g.speed,
 		Force:   g.force,
 		MaxTime: g.maxTime,
-		Block:   0, // 0 = blocking: the ack means the fingers have stopped
-		Type:    0, // parallel two-finger, not rotary
-	})
+		// Non-blocking so the shared command socket is free while the fingers move and a new move can supersede this one.
+		Block: 1,
+		Type:  0, // parallel two-finger, not rotary
+	}); err != nil {
+		return err
+	}
+	return g.waitForGripperMove(ctx, pos, sentAt)
+}
+
+// Returns on the first post-send frame that shows the fingers stopped after moving, at the target, or
+// still idle after gripperStartGrace; a stall on an object reports clamped, which also ends the wait.
+func (g *fairinoGripper) waitForGripperMove(ctx context.Context, pos int, sentAt time.Time) error {
+	deadline := sentAt.Add(time.Duration(g.maxTime)*time.Millisecond + moveAckMargin)
+	started := false
+	for {
+		if fr, ok, _ := g.status.latest(); ok && fr.GripperValid && fr.ReceivedAt.After(sentAt) {
+			if fr.GripperMotionDone == gripperMotionMoving {
+				started = true
+			} else if started || absInt(int(fr.GripperPosition)-pos) <= gripperTargetTolerance ||
+				time.Since(sentAt) >= gripperStartGrace {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("gripper move to %d did not finish within %v", pos, deadline.Sub(sentAt))
+		}
+		if !utils.SelectContextOrWait(ctx, motionPollInterval) {
+			return ctx.Err()
+		}
+	}
 }
 
 func (g *fairinoGripper) Open(ctx context.Context, extra map[string]any) error {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done := g.startMove(ctx)
 	defer done()
 	return g.moveGripper(ctx, g.openPos)
 }
 
 func (g *fairinoGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done := g.startMove(ctx)
 	defer done()
 	if err := g.moveGripper(ctx, g.grabPos); err != nil {
 		return false, err
 	}
-	// The 8080 ack can beat the 8083 feed by a frame or two; reading now would see pre-clamp state.
-	g.waitForGripperSettled(ctx, time.Now())
 	status, err := g.IsHoldingSomething(ctx, extra)
 	if err != nil {
 		return false, err
@@ -240,17 +273,31 @@ func (g *fairinoGripper) Grab(ctx context.Context, extra map[string]any) (bool, 
 	return status.IsHoldingSomething, nil
 }
 
-func (g *fairinoGripper) waitForGripperSettled(ctx context.Context, after time.Time) {
-	deadline := time.Now().Add(gripperSettleTimeout)
-	for time.Now().Before(deadline) && ctx.Err() == nil {
-		fr, ok, _ := g.status.latest()
-		if ok && fr.GripperValid && fr.ReceivedAt.After(after) && fr.GripperMotionDone != gripperMotionMoving {
-			return
-		}
-		if !utils.SelectContextOrWait(ctx, 20*time.Millisecond) {
-			return
-		}
+// SetPercentOpen moves the fingers linearly between grab_position (0.0) and open_position (1.0)
+// and blocks until they stop, including on an object. Stop or a newer move cancels the wait.
+func (g *fairinoGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return fmt.Errorf("percent open must be between 0.0 and 1.0, got %v", percentOpen)
 	}
+	ctx, done := g.startMove(ctx)
+	defer done()
+	pos := g.grabPos + int(math.Round(percentOpen*float64(g.openPos-g.grabPos)))
+	return g.moveGripper(ctx, pos)
+}
+
+// PercentOpen reads the live finger position from the status feed on SetPercentOpen's scale.
+func (g *fairinoGripper) PercentOpen(ctx context.Context, extra map[string]any) (float64, error) {
+	fr, err := g.gripperFrame(ctx)
+	if err != nil {
+		return 0, err
+	}
+	p := float64(int(fr.GripperPosition)-g.grabPos) / float64(g.openPos-g.grabPos)
+	return math.Max(0, math.Min(1, p)), nil
+}
+
+// Properties reports percent-open support.
+func (g *fairinoGripper) Properties(ctx context.Context, extra map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
 func (g *fairinoGripper) IsHoldingSomething(ctx context.Context, extra map[string]any) (gripper.HoldingStatus, error) {
@@ -286,8 +333,21 @@ func (g *fairinoGripper) gripperFrame(ctx context.Context) (statusFrame, error) 
 	return fr, nil
 }
 
+func (g *fairinoGripper) startMove(ctx context.Context) (context.Context, func()) {
+	g.movesInFlight.Add(1)
+	ctx, done := g.opMgr.New(ctx)
+	return ctx, func() {
+		done()
+		g.movesInFlight.Add(-1)
+	}
+}
+
 func (g *fairinoGripper) IsMoving(ctx context.Context) (bool, error) {
-	return g.opMgr.OpRunning(), nil
+	if g.movesInFlight.Load() > 0 {
+		return true, nil
+	}
+	fr, ok, _ := g.status.latest()
+	return ok && fr.GripperValid && fr.GripperMotionDone == gripperMotionMoving, nil
 }
 
 // The controller has no gripper stop command; this cancels the in-flight call, not the motion.
@@ -321,6 +381,8 @@ func (g *fairinoGripper) CurrentInputs(ctx context.Context) ([]referenceframe.In
 }
 
 func (g *fairinoGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
+	ctx, done := g.startMove(ctx)
+	defer done()
 	for _, in := range inputs {
 		if err := g.moveGripper(ctx, int(inputsToPercent(in, g.strokeMM))); err != nil {
 			return err
@@ -408,6 +470,11 @@ func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map
 		}
 		return map[string]any{"ok": true}, nil
 	case "move":
+		g.deprecatedOnce.Do(func() {
+			g.logger.CWarnw(ctx, `DoCommand "move" is deprecated; use SetPercentOpen and GetPercentOpen instead`)
+		})
+		ctx, done := g.startMove(ctx)
+		defer done()
 		pos := intFromCmd(cmd, "position")
 		if s := intFromCmd(cmd, "speed"); s > 0 {
 			g.speed = s
@@ -427,6 +494,13 @@ func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map
 func valueOr(v, def int) int {
 	if v == 0 {
 		return def
+	}
+	return v
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
 	}
 	return v
 }
