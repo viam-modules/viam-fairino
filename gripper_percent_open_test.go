@@ -436,6 +436,84 @@ func TestMoveDoCommandResponseCarriesDeprecation(t *testing.T) {
 	}
 }
 
+func TestCancelledWaiterHoldsSlotUntilPredecessorExits(t *testing.T) {
+	g, f := newSimGripper(t, 50, 5, -1)
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.holdGripper = hold
+	f.mu.Unlock()
+
+	errA := make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 1, nil) }()
+	f.waitFor(t, cmdIDMoveGripper)
+	waitEntered(t, g, 1)
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	errB := make(chan error, 1)
+	go func() { errB <- g.SetPercentOpen(ctxB, 0, nil) }()
+	waitEntered(t, g, 2)
+	cancelB()
+	if err := waitErr(t, errB); !errors.Is(err, context.Canceled) {
+		t.Fatalf("B returned %v, want context.Canceled", err)
+	}
+	g.moveMu.Lock()
+	held := g.curMove != nil
+	g.moveMu.Unlock()
+	if !held {
+		t.Error("B released the move slot while A was still in flight")
+	}
+
+	errC := make(chan error, 1)
+	go func() { errC <- g.SetPercentOpen(context.Background(), 0.3, nil) }()
+	waitEntered(t, g, 3)
+	time.Sleep(50 * time.Millisecond)
+	if n := f.count(cmdIDMoveGripper); n != 1 {
+		t.Errorf("C sent while A was still in flight; %d MoveGrippers", n)
+	}
+	close(hold)
+
+	if err := waitErr(t, errA); !errors.Is(err, context.Canceled) {
+		t.Errorf("A returned %v, want context.Canceled", err)
+	}
+	if err := waitErr(t, errC); err != nil {
+		t.Errorf("C returned %v", err)
+	}
+	if got := lastMoveGripperTarget(t, f); got != 30 {
+		t.Errorf("last commanded target %d, want C's 30", got)
+	}
+	waitNotMoving(t, g)
+}
+
+func TestCloseWaitsForHeldSlotRelease(t *testing.T) {
+	g, f := newSimGripper(t, 50, 5, -1)
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.holdGripper = hold
+	f.mu.Unlock()
+
+	errA := make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 1, nil) }()
+	f.waitFor(t, cmdIDMoveGripper)
+	waitEntered(t, g, 1)
+	ctxB, cancelB := context.WithCancel(context.Background())
+	errB := make(chan error, 1)
+	go func() { errB <- g.SetPercentOpen(ctxB, 0, nil) }()
+	waitEntered(t, g, 2)
+	cancelB()
+	_ = waitErr(t, errB)
+
+	time.AfterFunc(50*time.Millisecond, func() { close(hold) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := g.movesInFlight.Load(); n != 0 {
+		t.Errorf("%d moves still in flight after Close", n)
+	}
+	_ = waitErr(t, errA)
+}
+
 func isMoving(t *testing.T, g *fairinoGripper) bool {
 	t.Helper()
 	moving, err := g.IsMoving(context.Background())

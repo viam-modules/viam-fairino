@@ -383,7 +383,11 @@ func (g *fairinoGripper) startMove(ctx context.Context) (context.Context, func()
 		select {
 		case <-prev.done:
 		case <-ctx.Done():
-			finish()
+			// Hold the slot until prev exits so a newer call still waits behind it.
+			go func() {
+				<-prev.done
+				finish()
+			}()
 			return nil, nil, ctx.Err()
 		}
 	}
@@ -478,6 +482,9 @@ func (g *fairinoGripper) Status(ctx context.Context) (map[string]any, error) {
 }
 
 func (g *fairinoGripper) Close(ctx context.Context) error {
+	_ = g.Stop(ctx, nil)
+	for g.movesInFlight.Load() > 0 && utils.SelectContextOrWait(ctx, motionPollInterval) {
+	}
 	releaseStatusClient(g.host, statusPort)
 	releaseCommandClient(g.host, commandPort)
 	return nil
