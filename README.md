@@ -249,9 +249,10 @@ wait of the one in flight and sends its own target, so streaming `SetPercentOpen
 is latest-wins. `MoveGripper` is sent non-blocking, so the command connection
 shared with the arm is held only for its ack, not for the motion.
 
-`{"command": "move", "position": <0-100>}` is deprecated: it still works but logs
-a warning the first time it is used. Use `SetPercentOpen` and `GetPercentOpen`
-instead.
+`{"command": "move", "position": <0-100>}` is deprecated and will be removed in a
+future release. It still works, runs through the same move as `SetPercentOpen`,
+and logs a warning the first time it is used. Use `SetPercentOpen` and
+`GetPercentOpen` instead.
 
 Gripper *commands* go to port 8080 (manual chapter 7.1: `SetGripperConfig`,
 `GetGripperConfig`, `ActGripper`, `MoveGripper`); gripper *state* comes from the

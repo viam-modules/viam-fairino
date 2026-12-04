@@ -80,7 +80,7 @@ const errcodeGripperMove = 73
 
 const moveAckMargin = 5 * time.Second
 
-// A move to where the fingers already are, or onto a part they already touch, never reports moving.
+// A move to the current position or onto an already touched part never reports moving.
 const gripperStartGrace = time.Second
 
 const gripperTargetTolerance = 2
@@ -98,6 +98,7 @@ type fairinoGripper struct {
 	model    referenceframe.Model
 	strokeMM float64
 
+	speedForceMu sync.Mutex
 	speed        int
 	force        int
 	maxTime      int
@@ -109,7 +110,7 @@ type fairinoGripper struct {
 
 	deprecatedOnce sync.Once
 
-	// Counts motion calls from entry, so IsMoving has no false gap while one supersedes another.
+	// Counted before opMgr.New so IsMoving has no false gap during a supersede.
 	movesInFlight atomic.Int32
 }
 
@@ -215,24 +216,25 @@ func (g *fairinoGripper) moveGripper(ctx context.Context, pos int) error {
 }
 
 func (g *fairinoGripper) moveGripperOnce(ctx context.Context, pos int) error {
+	g.speedForceMu.Lock()
+	speed, force := g.speed, g.force
+	g.speedForceMu.Unlock()
 	sentAt := time.Now()
 	if err := g.cmd.moveGripper(ctx, moveGripperParams{
 		Index:   gripperIndex,
 		Pos:     pos,
-		Vel:     g.speed,
-		Force:   g.force,
+		Vel:     speed,
+		Force:   force,
 		MaxTime: g.maxTime,
-		// Non-blocking so the shared command socket is free while the fingers move and a new move can supersede this one.
-		Block: 1,
-		Type:  0, // parallel two-finger, not rotary
+		Block:   1, // non-blocking: frees the shared socket and lets a newer move supersede this one
+		Type:    0, // parallel two-finger, not rotary
 	}); err != nil {
 		return err
 	}
 	return g.waitForGripperMove(ctx, pos, sentAt)
 }
 
-// Returns on the first post-send frame that shows the fingers stopped after moving, at the target, or
-// still idle after gripperStartGrace; a stall on an object reports clamped, which also ends the wait.
+// A stall on an object reports clamped, which ends the wait like reaching the target.
 func (g *fairinoGripper) waitForGripperMove(ctx context.Context, pos int, sentAt time.Time) error {
 	deadline := sentAt.Add(time.Duration(g.maxTime)*time.Millisecond + moveAckMargin)
 	started := false
@@ -279,9 +281,12 @@ func (g *fairinoGripper) SetPercentOpen(ctx context.Context, percentOpen float64
 	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
 		return fmt.Errorf("percent open must be between 0.0 and 1.0, got %v", percentOpen)
 	}
+	return g.moveTo(ctx, g.grabPos+int(math.Round(percentOpen*float64(g.openPos-g.grabPos))))
+}
+
+func (g *fairinoGripper) moveTo(ctx context.Context, pos int) error {
 	ctx, done := g.startMove(ctx)
 	defer done()
-	pos := g.grabPos + int(math.Round(percentOpen*float64(g.openPos-g.grabPos)))
 	return g.moveGripper(ctx, pos)
 }
 
@@ -420,6 +425,9 @@ func (g *fairinoGripper) Close(ctx context.Context) error {
 	return nil
 }
 
+// DoCommand runs the gripper's bring-up and diagnostic commands.
+//
+// Deprecated: the "move" command will be removed in a future release; use SetPercentOpen and PercentOpen.
 func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	command, _ := cmd["command"].(string)
 	switch command {
@@ -471,18 +479,19 @@ func (g *fairinoGripper) DoCommand(ctx context.Context, cmd map[string]any) (map
 		return map[string]any{"ok": true}, nil
 	case "move":
 		g.deprecatedOnce.Do(func() {
-			g.logger.CWarnw(ctx, `DoCommand "move" is deprecated; use SetPercentOpen and GetPercentOpen instead`)
+			g.logger.CWarnf(ctx, "DoCommand %q is deprecated and will be removed in a future release; "+
+				"use the gripper API's SetPercentOpen and GetPercentOpen instead", command)
 		})
-		ctx, done := g.startMove(ctx)
-		defer done()
 		pos := intFromCmd(cmd, "position")
+		g.speedForceMu.Lock()
 		if s := intFromCmd(cmd, "speed"); s > 0 {
 			g.speed = s
 		}
 		if f := intFromCmd(cmd, "force"); f > 0 {
 			g.force = f
 		}
-		if err := g.moveGripper(ctx, pos); err != nil {
+		g.speedForceMu.Unlock()
+		if err := g.moveTo(ctx, pos); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "position": pos}, nil

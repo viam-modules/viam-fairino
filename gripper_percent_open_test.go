@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/resource"
 )
 
@@ -273,6 +274,59 @@ func TestWaitingGripperMoveLeavesCommandSocketFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = waitErr(t, errCh)
+}
+
+func lastMoveGripperFrame(t *testing.T, f *fakeCommandPort) string {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.received) - 1; i >= 0; i-- {
+		if f.received[i] == cmdIDMoveGripper {
+			return f.data[i]
+		}
+	}
+	t.Fatal("no MoveGripper sent")
+	return ""
+}
+
+func TestMoveDoCommandSendsSameFrameAsSetPercentOpen(t *testing.T) {
+	for _, p := range []float64{0, 0.5, 1} {
+		g, f := newSimGripper(t, 25, 10, -1)
+		if err := g.SetPercentOpen(context.Background(), p, nil); err != nil {
+			t.Fatal(err)
+		}
+		want := lastMoveGripperFrame(t, f)
+		resp, err := g.DoCommand(context.Background(), map[string]any{"command": "move", "position": float64(100 * p)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := lastMoveGripperFrame(t, f); got != want {
+			t.Errorf("p=%v: move sent %q, SetPercentOpen sent %q", p, got, want)
+		}
+		if resp["ok"] != true || resp["position"] != int(100*p) {
+			t.Errorf("p=%v: response %v", p, resp)
+		}
+	}
+}
+
+func TestMoveDoCommandWarnsOncePerInstance(t *testing.T) {
+	for range 2 {
+		g, _ := newSimGripper(t, 0, 10, -1)
+		logger, logs := logging.NewObservedTestLogger(t)
+		g.logger = logger
+		for range 3 {
+			if _, err := g.DoCommand(context.Background(), map[string]any{"command": "move", "position": 0}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		warnings := logs.FilterMessageSnippet("will be removed").All()
+		if len(warnings) != 1 {
+			t.Fatalf("got %d deprecation warnings, want 1", len(warnings))
+		}
+		if !strings.Contains(warnings[0].Message, `"move"`) {
+			t.Errorf("warning does not name the key: %q", warnings[0].Message)
+		}
+	}
 }
 
 func isMoving(t *testing.T, g *fairinoGripper) bool {
