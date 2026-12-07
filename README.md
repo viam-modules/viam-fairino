@@ -107,6 +107,7 @@ This module provides the following model(s):
 | `mesh_decimation_ratios` | []float | no | Only used when `use_urdf` is true; per-collision-mesh decimation ratios (document order). |
 | `motion` | string | no | Name of the `motion.Service` `MoveToPosition` delegates to. Defaults to this robot's `"builtin"` motion service if available (optional dependency); naming one explicitly makes it a hard dependency instead. See the Cartesian motion section above. |
 | `blend_time_ms` | int | no | `MoveJ`'s non-blocking `blendT` field, 0-500. Default 0 (disabled): every waypoint decelerates to a full stop before the next, the original behavior. A nonzero value blends through every waypoint but the last in a multi-waypoint move (`MoveThroughJointPositions`, and therefore `GoToInputs`/`MoveToPosition` too, since both delegate to it) instead of stopping at each — see the blending caveat below. |
+| `collision_level` | int | no | Collision detection level for all six joints, 1-10, where 1 is the most sensitive. Set with `SetAnticollision()` (manual §5.4.4) when the arm is configured, and saved on the controller, so removing the attribute keeps the last level. Unset leaves the controller's level alone. The arm fails to configure if the controller rejects the level. |
 
 The controller's ports are fixed by firmware (status 8083, commands 8080) and
 are not configurable. Both the arm and the gripper speak only these two

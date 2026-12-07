@@ -435,6 +435,19 @@ func (c *commandClient) setToolCoord(ctx context.Context, toolNum int, coord [6]
 	return err
 }
 
+func (c *commandClient) setAnticollision(ctx context.Context, level int) error {
+	resp, err := c.send(ctx, cmdIDSetAnticollision, formatSetAnticollision(level))
+	if err != nil {
+		return err
+	}
+	return parseErrcode(resp)
+}
+
+// Mode 0 is levels, not percentages; the trailing 1 saves them to the controller's config file.
+func formatSetAnticollision(level int) string {
+	return fmt.Sprintf("SetAnticollision(0,{%[1]d,%[1]d,%[1]d,%[1]d,%[1]d,%[1]d},1)", level)
+}
+
 // Manual Table 2-6 field order.
 type moveLParams struct {
 	Joints [6]float64 // degrees; IK seed/branch for Pose
