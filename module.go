@@ -56,6 +56,9 @@ type Config struct {
 
 	// MoveJ blendT in ms (manual Table 2-1).
 	BlendTimeMs int `json:"blend_time_ms,omitempty"`
+
+	// 1 (most sensitive) to 10, for all joints (manual §5.4.4). nil leaves the controller's level alone.
+	CollisionLevel *int `json:"collision_level,omitempty"`
 }
 
 func (cfg *Config) Validate(path string) ([]string, []string, error) {
@@ -77,6 +80,11 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if v := cfg.BlendTimeMs; v < 0 || v > 500 {
 		return nil, nil, fmt.Errorf("%s: blend_time_ms must be between 0 and 500, got %d", path, v)
+	}
+	if cfg.CollisionLevel != nil {
+		if v := *cfg.CollisionLevel; v < 1 || v > 10 {
+			return nil, nil, fmt.Errorf("%s: collision_level must be between 1 and 10, got %d", path, v)
+		}
 	}
 
 	var deps, optionalDeps []string
@@ -135,6 +143,22 @@ func newViamFairinoFairino(ctx context.Context, deps resource.Dependencies, rawC
 
 const detectModelTimeout = 5 * time.Second
 
+const setCollisionLevelTimeout = 5 * time.Second
+
+// applyCollisionLevel fails rather than warns: an arm left at a different collision level than
+// configured would trip, or fail to, unexpectedly.
+func applyCollisionLevel(ctx context.Context, cmd *commandClient, level *int) error {
+	if level == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, setCollisionLevelTimeout)
+	defer cancel()
+	if err := cmd.setAnticollision(ctx, *level); err != nil {
+		return fmt.Errorf("setting collision_level %d: %w", *level, err)
+	}
+	return nil
+}
+
 func detectModel(ctx context.Context, cmd *commandClient, logger logging.Logger) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, detectModelTimeout)
 	defer cancel()
@@ -188,6 +212,11 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	}
 	// Can't miss: modelName was validated or came from detectModel.
 	assets := modelRegistry[modelName]
+
+	if err := applyCollisionLevel(ctx, cmd, conf.CollisionLevel); err != nil {
+		cancelFunc()
+		return nil, err
+	}
 
 	var motionSvc motion.Service
 	if conf.Motion != "" {

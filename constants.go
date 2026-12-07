@@ -250,6 +250,7 @@ const (
 	cmdIDGetForwardKin = 377 // manual §6.3.24, Table 6-3-24
 
 	cmdIDSetToolCoord       = 316  // manual §5.3.1, Table 5-3-1
+	cmdIDSetAnticollision   = 305  // manual §5.4.4, Table 5-4-4
 	cmdIDGetToolCoordWithID = 1261 // manual §6.2.7, Table 6-2-7
 
 	cmdIDSetGripperConfig = 226 // §7.1.1, Table 7-1-1
