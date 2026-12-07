@@ -186,12 +186,29 @@ go run ./cmd/fairino-test -host <ip> gripper open|close|move <0-100>
 | `EndPosition` | ✅ via forward kinematics — see its doc comment for a still-open design question (device-reported pose vs. FK) |
 | `Stop` | sends `STOP` and returns once the joints stop moving |
 | `MoveThroughJointPositionsStreamed` | not implemented (returns gRPC `Unimplemented`) |
-| `Properties` | Cartesian commands supported (via `MoveToPosition`'s motion service); manual mode not |
-| `SetManualMode` / `ManualMode` | not implemented (returns gRPC `Unimplemented`); use the `enter_drag_mode`/`exit_drag_mode` DoCommands |
+| `Properties` | Cartesian commands (via `MoveToPosition`'s motion service) and manual mode supported |
+| `SetManualMode` / `ManualMode` | the controller's drag-teach (free-drive) mode (see below) |
 
 If the status connection drops, the implemented methods return the connection
 error rather than stale data, and `Status` reports the resource unhealthy. The
 reader reconnects automatically with backoff.
+
+## Manual mode
+
+`SetManualMode` switches the controller's drag-teach (free-drive) mode with
+`DragTeachSwitch` (CMD_ID 333), the undocumented command the WebApp's drag toggle
+sends. The manual's `SetDragMode3Param` needs joint-torque-sensor calibration and
+never enters drag mode.
+
+- Entering is refused while a move is running or the arm is moving. Re-entering
+  while already in drag mode is allowed, e.g. to restart the time limit.
+- With `enabledFor` > 0 the arm leaves drag mode after that long, or when the
+  resource closes, whichever comes first.
+- `ManualMode` reads the controller's robot mode, so it also sees drag mode
+  entered from the WebApp.
+
+Drag mode holds the arm against gravity using the payload configured on the
+controller; if that doesn't match what's on the flange, the arm drifts.
 
 ## DoCommand
 
@@ -201,8 +218,9 @@ positions/torques, device-reported TCP pose, digital IO, force/torque sensor
 data, e-stop, motion-done, and frame diagnostics (`payload_len`,
 `frame_count`). Useful for bring-up and debugging.
 
-`{"command": "enter_drag_mode"}` / `{"command": "exit_drag_mode"}` toggle the
-controller's drag-teach (free-drive) mode. This uses an undocumented command
+`{"command": "enter_drag_mode"}` / `{"command": "exit_drag_mode"}` do the same as
+`SetManualMode(true)` / `SetManualMode(false)`
+with no time limit.
 
 `{"command": "rotate_around_edge", "degrees": <float>, "axis": "x"|"y"|"z" (optional, default "x"), "speed": <float, optional, default 100>}`
 rotates the TCP in place around the origin of the currently-active tool
