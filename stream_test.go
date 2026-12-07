@@ -48,10 +48,14 @@ func restingPoints(n int) []arm.TrajectoryPoint {
 }
 
 func startStream(s *fairinoArm, points []arm.TrajectoryPoint) (<-chan error, chan arm.Response) {
+	return startStreamExtra(s, points, nil)
+}
+
+func startStreamExtra(s *fairinoArm, points []arm.TrajectoryPoint, extra map[string]interface{}) (<-chan error, chan arm.Response) {
 	batches := make(chan []arm.TrajectoryPoint, 1)
 	responses := make(chan arm.Response, 16)
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.MoveThroughJointPositionsStreamed(context.Background(), batches, responses, nil) }()
+	go func() { errCh <- s.MoveThroughJointPositionsStreamed(context.Background(), batches, responses, extra) }()
 	batches <- points
 	close(batches)
 	return errCh, responses
@@ -91,6 +95,43 @@ func TestStreamSendsOneServoJPerPointOnSchedule(t *testing.T) {
 	}
 	if f.count(cmdIDStop) != 0 {
 		t.Errorf("a clean stream sent STOP: %v", f.commands())
+	}
+}
+
+func TestStreamWaitsForStartAt(t *testing.T) {
+	f := newFakeCommandPort(t)
+	s := newMotionTestArm(t, f, atRestFrame, Config{})
+
+	startAt := time.Now().Add(150 * time.Millisecond)
+	errCh, _ := startStreamExtra(s, restingPoints(3), map[string]interface{}{streamStartAtKey: float64(startAt.UnixMicro())})
+	if err := waitErr(t, errCh); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+
+	_, at := f.servoJs()
+	if len(at) != 2 {
+		t.Fatalf("sent %d ServoJs, want 2", len(at))
+	}
+	if early := startAt.Sub(at[0]); early > time.Millisecond {
+		t.Errorf("first ServoJ went out %v before start_at", early)
+	}
+	if late := at[0].Sub(startAt); late > 20*time.Millisecond {
+		t.Errorf("first ServoJ went out %v after start_at", late)
+	}
+}
+
+func TestStreamRefusesMissedStartAt(t *testing.T) {
+	f := newFakeCommandPort(t)
+	s := newMotionTestArm(t, f, atRestFrame, Config{})
+
+	startAt := time.Now().Add(-50 * time.Millisecond)
+	errCh, _ := startStreamExtra(s, restingPoints(3), map[string]interface{}{streamStartAtKey: float64(startAt.UnixMicro())})
+	err := waitErr(t, errCh)
+	if err == nil || !strings.Contains(err.Error(), streamStartAtKey) {
+		t.Fatalf("got %v, want an error about the missed %s", err, streamStartAtKey)
+	}
+	if data, _ := f.servoJs(); len(data) != 0 {
+		t.Errorf("sent %d ServoJs after missing start_at, want none", len(data))
 	}
 }
 

@@ -23,7 +23,25 @@ const (
 	streamSettleTimeout         = 2 * time.Second
 	// How far a setpoint may fall behind its scheduled send time; later ones would reach the arm in a burst.
 	maxStreamLate = 2 * maxServoInterval
+	// extra key: the wall-clock start (Unix microseconds) for the trajectory's t=0. Arms given the same value start together.
+	streamStartAtKey = "start_at_unix_us"
+	// How late past start_at the trajectory may still begin; later than this it would run out of step.
+	maxStreamStartLate = 2 * time.Millisecond
 )
+
+// streamStartAt reads extra's start time; the zero Time means "start as soon as the trajectory arrives".
+func streamStartAt(extra map[string]interface{}) (time.Time, error) {
+	v, ok := extra[streamStartAtKey]
+	if !ok {
+		return time.Time{}, nil
+	}
+	// Numbers in extra arrive as float64 after the gRPC round trip.
+	us, ok := v.(float64)
+	if !ok {
+		return time.Time{}, fmt.Errorf("%s must be a number of Unix microseconds, got %T", streamStartAtKey, v)
+	}
+	return time.UnixMicro(int64(us)), nil
+}
 
 // MoveThroughJointPositionsStreamed plays the trajectory as ServoJ setpoints.
 // Each setpoint is sent at the previous point's time with the gap as its
@@ -36,6 +54,11 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 ) error {
 	ctx, done := s.opMgr.New(ctx)
 	defer done()
+
+	startAt, err := streamStartAt(extra)
+	if err != nil {
+		return err
+	}
 
 	var (
 		prev    arm.TrajectoryPoint
@@ -75,6 +98,16 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 			if started {
 				if anchor.IsZero() {
 					anchor = time.Now()
+					if !startAt.IsZero() {
+						if late := anchor.Sub(startAt); late > maxStreamStartLate {
+							return fail(fmt.Errorf("trajectory was ready %v after its %s start; not starting out of step",
+								late, streamStartAtKey))
+						}
+						if !utils.SelectContextOrWait(ctx, time.Until(startAt)) {
+							return fail(ctx.Err())
+						}
+						anchor = startAt
+					}
 				}
 				moving = true
 				if err := s.servoBetween(ctx, anchor, prev, p); err != nil {
