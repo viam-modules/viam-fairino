@@ -80,6 +80,30 @@ your workcell, leave `blend_time_ms` at 0 for motion-service-driven moves,
 or otherwise account for the corner-cutting in how the plan's waypoints are
 spaced.
 
+## E-stop behavior
+
+Fairino controllers ship with the e-stop on Category 0, which cuts arm power.
+After the button is released, every command fails with errcode 31 ("disconnect
+power and restart the control box") until the control box is power-cycled;
+`ResetAllError` and `RobotEnable` don't clear it.
+
+So by default the driver sets the e-stop to Category 1b (200 ms, 10 mm limits)
+with Auto Enable each time the arm is configured. It sends
+`SetEmergencyStopParam` (CMD_ID 840) and `SetEStopAutoEnable` (CMD_ID 1279),
+undocumented commands taken from the WebApp's safety page. Releasing the button
+then re-enables the arm, and it takes commands again with no power cycle or
+module restart. Auto Enable only re-energizes the arm; nothing resumes motion
+on release.
+
+- Skipped with a warning if the arm is e-stopped while being configured: sent
+  then, the controller stopped answering. Reconfigure the arm after release to
+  apply it.
+- A failure is a warning, not a failed configure, since older firmware may not
+  have these commands.
+- `estop_auto_recovery: false` sends nothing, e.g. to keep a category chosen on
+  the WebApp. It doesn't put back a setting the driver already changed.
+- To change it by hand: WebApp → Initial → Safety → Emergency stop.
+
 ## Models
 
 This module provides the following model(s):
@@ -108,6 +132,7 @@ This module provides the following model(s):
 | `motion` | string | no | Name of the `motion.Service` `MoveToPosition` delegates to. Defaults to this robot's `"builtin"` motion service if available (optional dependency); naming one explicitly makes it a hard dependency instead. See the Cartesian motion section above. |
 | `blend_time_ms` | int | no | `MoveJ`'s non-blocking `blendT` field, 0-500. Default 0 (disabled): every waypoint decelerates to a full stop before the next, the original behavior. A nonzero value blends through every waypoint but the last in a multi-waypoint move (`MoveThroughJointPositions`, and therefore `GoToInputs`/`MoveToPosition` too, since both delegate to it) instead of stopping at each — see the blending caveat below. |
 | `collision_level` | int | no | Collision detection level for all six joints, 1-10, where 1 is the most sensitive. Set with `SetAnticollision()` (manual §5.4.4) when the arm is configured, and saved on the controller, so removing the attribute keeps the last level. Unset leaves the controller's level alone. The arm fails to configure if the controller rejects the level. |
+| `estop_auto_recovery` | bool | no | Unset or `true` sets the e-stop to Category 1b with Auto Enable when the arm is configured, so releasing it doesn't need a power cycle. `false` leaves the controller's setting alone. See [E-stop behavior](#e-stop-behavior). |
 
 The controller's ports are fixed by firmware (status 8083, commands 8080) and
 are not configurable. Both the arm and the gripper speak only these two
