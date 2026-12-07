@@ -23,6 +23,7 @@ type fakeCommandPort struct {
 
 	mu             sync.Mutex
 	received       []int
+	data           []string
 	at             []time.Time
 	fwdKin         int
 	failFwdKinFrom int
@@ -58,13 +59,14 @@ func (f *fakeCommandPort) serve(conn net.Conn) {
 		if err != nil {
 			return
 		}
-		cnt, cmdID, _, err := decodeCmdFrame(raw)
+		cnt, cmdID, data, err := decodeCmdFrame(raw)
 		if err != nil {
 			return
 		}
 		respID, respData := cmdID, "1"
 		f.mu.Lock()
 		f.received = append(f.received, cmdID)
+		f.data = append(f.data, data)
 		f.at = append(f.at, time.Now())
 		if cmdID == cmdIDGetForwardKin {
 			f.fwdKin++
@@ -96,6 +98,18 @@ func (f *fakeCommandPort) commands() []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.received)
+}
+
+func (f *fakeCommandPort) sent(cmdID int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for i, c := range f.received {
+		if c == cmdID {
+			out = append(out, f.data[i])
+		}
+	}
+	return out
 }
 
 func (f *fakeCommandPort) count(cmdID int) int {

@@ -126,6 +126,10 @@ type fairinoArm struct {
 
 	cancelCtx  context.Context
 	cancelFunc func()
+
+	manualMu   sync.Mutex
+	manualGen  uint64
+	manualExit *time.Timer
 }
 
 func newViamFairinoFairino(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (arm.Arm, error) {
@@ -337,12 +341,12 @@ func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) 
 		}
 		return statusDump(fr), nil
 	case "enter_drag_mode":
-		if err := s.cmd.dragTeachSwitch(ctx, true); err != nil {
+		if err := s.SetManualMode(ctx, true, 0, nil); err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{"ok": true}, nil
 	case "exit_drag_mode":
-		if err := s.cmd.dragTeachSwitch(ctx, false); err != nil {
+		if err := s.SetManualMode(ctx, false, 0, nil); err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{"ok": true}, nil
@@ -760,6 +764,7 @@ func orDefaultInt(v, def int) int {
 }
 
 func (s *fairinoArm) Close(context.Context) error {
+	s.closeManualMode()
 	releaseStatusClient(s.host, statusPort)
 	releaseCommandClient(s.host, commandPort)
 	s.cancelFunc()
@@ -848,15 +853,7 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 }
 
 func (s *fairinoArm) Properties(ctx context.Context, extra map[string]interface{}) (arm.Properties, error) {
-	return arm.Properties{SupportCartesianCommands: true}, nil
-}
-
-func (s *fairinoArm) SetManualMode(ctx context.Context, manualMode bool, enabledFor time.Duration, extra map[string]interface{}) error {
-	return rdkgrpc.UnimplementedError
-}
-
-func (s *fairinoArm) ManualMode(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	return false, rdkgrpc.UnimplementedError
+	return arm.Properties{SupportCartesianCommands: true, SupportManualMode: true}, nil
 }
 
 func (s *fairinoArm) Kinematics(ctx context.Context) (referenceframe.Model, error) {
