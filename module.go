@@ -60,7 +60,7 @@ type Config struct {
 	// 1 (most sensitive) to 10, for all joints (manual §5.4.4). nil leaves the controller's level alone.
 	CollisionLevel *int `json:"collision_level,omitempty"`
 
-	// nil or true sets the e-stop to Category 1b with Auto Enable; false leaves the controller's setting alone.
+	// nil or true sets the e-stop to Category 1b with Auto Enable; false turns Auto Enable off and leaves the category alone.
 	EStopAutoRecovery *bool `json:"estop_auto_recovery,omitempty"`
 }
 
@@ -172,9 +172,6 @@ const (
 )
 
 func (s *fairinoArm) applyEStopRecovery(ctx context.Context) error {
-	if s.cfg.EStopAutoRecovery != nil && !*s.cfg.EStopAutoRecovery {
-		return nil
-	}
 	// Sent while e-stopped, SetEmergencyStopParam went unanswered and the controller then
 	// refused new command connections until a power cycle.
 	fr, ok, _ := s.status.latest()
@@ -186,10 +183,13 @@ func (s *fairinoArm) applyEStopRecovery(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, setEStopRecoveryTimeout)
 	defer cancel()
-	if err := s.cmd.setEmergencyStopParam(ctx, eStopCategory1b, eStopTimeLimitMs, eStopDistLimitMm); err != nil {
-		return fmt.Errorf("SetEmergencyStopParam: %w", err)
+	autoEnable := s.cfg.EStopAutoRecovery == nil || *s.cfg.EStopAutoRecovery
+	if autoEnable {
+		if err := s.cmd.setEmergencyStopParam(ctx, eStopCategory1b, eStopTimeLimitMs, eStopDistLimitMm); err != nil {
+			return fmt.Errorf("SetEmergencyStopParam: %w", err)
+		}
 	}
-	if err := s.cmd.setEStopAutoEnable(ctx, true); err != nil {
+	if err := s.cmd.setEStopAutoEnable(ctx, autoEnable); err != nil {
 		return fmt.Errorf("SetEStopAutoEnable: %w", err)
 	}
 	return nil
@@ -290,7 +290,7 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	}
 	// Warn rather than fail: unlike collision_level this is a default, and older firmware may lack the commands.
 	if err := s.applyEStopRecovery(ctx); err != nil {
-		logger.CWarnw(ctx, "e-stop not set to Category 1b with Auto Enable; reconfigure the arm to retry", "err", err)
+		logger.CWarnw(ctx, "estop_auto_recovery not applied; reconfigure the arm to retry", "err", err)
 	}
 
 	return s, nil

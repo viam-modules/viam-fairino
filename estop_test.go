@@ -8,14 +8,16 @@ import (
 
 func TestApplyEStopRecovery(t *testing.T) {
 	on, off := true, false
+	autoEnable := []string{"SetEmergencyStopParam(2,200,10)", "SetEStopAutoEnable(1)"}
 	for _, tc := range []struct {
 		name    string
 		setting *bool
-		want    []int
+		cmds    []int
+		data    []string
 	}{
-		{"unset", nil, []int{cmdIDSetEmergencyStopParam, cmdIDSetEStopAutoEnable}},
-		{"true", &on, []int{cmdIDSetEmergencyStopParam, cmdIDSetEStopAutoEnable}},
-		{"false", &off, nil},
+		{"unset", nil, []int{cmdIDSetEmergencyStopParam, cmdIDSetEStopAutoEnable}, autoEnable},
+		{"true", &on, []int{cmdIDSetEmergencyStopParam, cmdIDSetEStopAutoEnable}, autoEnable},
+		{"false", &off, []int{cmdIDSetEStopAutoEnable}, []string{"SetEStopAutoEnable(0)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeCommandPort(t)
@@ -23,17 +25,11 @@ func TestApplyEStopRecovery(t *testing.T) {
 			if err := s.applyEStopRecovery(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if got := f.commands(); !slices.Equal(got, tc.want) {
-				t.Fatalf("sent %v, want %v", got, tc.want)
+			if got := f.commands(); !slices.Equal(got, tc.cmds) {
+				t.Errorf("sent CMD_IDs %v, want %v", got, tc.cmds)
 			}
-			if tc.want == nil {
-				return
-			}
-			if got, want := f.sent(cmdIDSetEmergencyStopParam), []string{"SetEmergencyStopParam(2,200,10)"}; !slices.Equal(got, want) {
-				t.Errorf("sent %q, want %q", got, want)
-			}
-			if got, want := f.sent(cmdIDSetEStopAutoEnable), []string{"SetEStopAutoEnable(1)"}; !slices.Equal(got, want) {
-				t.Errorf("sent %q, want %q", got, want)
+			if got := slices.Concat(f.sent(cmdIDSetEmergencyStopParam), f.sent(cmdIDSetEStopAutoEnable)); !slices.Equal(got, tc.data) {
+				t.Errorf("sent %q, want %q", got, tc.data)
 			}
 		})
 	}
