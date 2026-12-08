@@ -59,6 +59,9 @@ type Config struct {
 
 	// 1 (most sensitive) to 10, for all joints (manual §5.4.4). nil leaves the controller's level alone.
 	CollisionLevel *int `json:"collision_level,omitempty"`
+
+	// nil or true sets the e-stop to Category 1b with Auto Enable; false turns Auto Enable off and leaves the category alone.
+	EStopAutoRecovery *bool `json:"estop_auto_recovery,omitempty"`
 }
 
 func (cfg *Config) Validate(path string) ([]string, []string, error) {
@@ -159,6 +162,39 @@ func applyCollisionLevel(ctx context.Context, cmd *commandClient, level *int) er
 	return nil
 }
 
+const setEStopRecoveryTimeout = 5 * time.Second
+
+// SetEmergencyStopParam mode 2 is Category 1b. The limits are what controllers still on the factory Category 0 had.
+const (
+	eStopCategory1b  = 2
+	eStopTimeLimitMs = 200
+	eStopDistLimitMm = 10
+)
+
+func (s *fairinoArm) applyEStopRecovery(ctx context.Context) error {
+	// Sent while e-stopped, SetEmergencyStopParam went unanswered and the controller then
+	// refused new command connections until a power cycle.
+	fr, ok, _ := s.status.latest()
+	if !ok {
+		return errors.New("no status frame to confirm the arm isn't e-stopped")
+	}
+	if fr.EmergencyStop {
+		return errors.New("the arm is e-stopped")
+	}
+	ctx, cancel := context.WithTimeout(ctx, setEStopRecoveryTimeout)
+	defer cancel()
+	autoEnable := s.cfg.EStopAutoRecovery == nil || *s.cfg.EStopAutoRecovery
+	if autoEnable {
+		if err := s.cmd.setEmergencyStopParam(ctx, eStopCategory1b, eStopTimeLimitMs, eStopDistLimitMm); err != nil {
+			return fmt.Errorf("SetEmergencyStopParam: %w", err)
+		}
+	}
+	if err := s.cmd.setEStopAutoEnable(ctx, autoEnable); err != nil {
+		return fmt.Errorf("SetEStopAutoEnable: %w", err)
+	}
+	return nil
+}
+
 func detectModel(ctx context.Context, cmd *commandClient, logger logging.Logger) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, detectModelTimeout)
 	defer cancel()
@@ -251,6 +287,10 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	defer cancel()
 	if _, err := s.status.waitForFrame(waitCtx); err != nil {
 		logger.CWarnw(ctx, "no initial status frame received", "host", host, "err", err)
+	}
+	// Warn rather than fail: unlike collision_level this is a default, and older firmware may lack the commands.
+	if err := s.applyEStopRecovery(ctx); err != nil {
+		logger.CWarnw(ctx, "estop_auto_recovery not applied; reconfigure the arm to retry", "err", err)
 	}
 
 	return s, nil

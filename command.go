@@ -602,6 +602,33 @@ func (c *commandClient) actGripper(ctx context.Context, index, action int) error
 	return parseErrcode(resp)
 }
 
+func (c *commandClient) setEmergencyStopParam(ctx context.Context, mode, timeLimitMs, distLimitMm int) error {
+	resp, err := c.send(ctx, cmdIDSetEmergencyStopParam, formatSetEmergencyStopParam(mode, timeLimitMs, distLimitMm))
+	if err != nil {
+		return err
+	}
+	return parseErrcode(resp)
+}
+
+func formatSetEmergencyStopParam(mode, timeLimitMs, distLimitMm int) string {
+	return fmt.Sprintf("SetEmergencyStopParam(%d,%d,%d)", mode, timeLimitMs, distLimitMm)
+}
+
+func (c *commandClient) setEStopAutoEnable(ctx context.Context, on bool) error {
+	resp, err := c.send(ctx, cmdIDSetEStopAutoEnable, formatSetEStopAutoEnable(on))
+	if err != nil {
+		return err
+	}
+	return parseErrcode(resp)
+}
+
+func formatSetEStopAutoEnable(on bool) string {
+	if on {
+		return "SetEStopAutoEnable(1)"
+	}
+	return "SetEStopAutoEnable(0)"
+}
+
 func (c *commandClient) dragTeachSwitch(ctx context.Context, on bool) error {
 	state := 0
 	if on {
