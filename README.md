@@ -210,7 +210,7 @@ go run ./cmd/fairino-test -host <ip> gripper open|close|move <0-100>
 | `Kinematics` / `Geometries` / `Get3DModels` | ✅ real kinematic model (see the mesh/mass-inertia accuracy caveat above) |
 | `EndPosition` | ✅ via forward kinematics — see its doc comment for a still-open design question (device-reported pose vs. FK) |
 | `Stop` | sends `STOP` and returns once the joints stop moving |
-| `MoveThroughJointPositionsStreamed` | not implemented (returns gRPC `Unimplemented`) |
+| `MoveThroughJointPositionsStreamed` | one `ServoJ` (CMD_ID 376) per point, paced by each point's time; gaps over 8 ms are split. Rejects a stream that doesn't start at rest where the arm is, leaves the joint limits, or moves a joint faster than 180°/s, and sends `STOP` on any failure after motion starts. `extra["start_at_unix_us"]` holds t=0 until that wall-clock time, so arms given the same value start together; a trajectory not ready by then (more than 2 ms late) is refused |
 | `Properties` | Cartesian commands (via `MoveToPosition`'s motion service) and manual mode supported |
 | `SetManualMode` / `ManualMode` | the controller's drag-teach (free-drive) mode (see below) |
 
