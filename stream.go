@@ -14,20 +14,17 @@ import (
 )
 
 const (
-	// The vendor SDK's default ServoJ cmdT; longer gaps are split into steps no longer than this.
+	// The vendor SDK's default ServoJ cmdT.
 	maxServoInterval = 8 * time.Millisecond
 	// The bottom of ServoJ's documented cmdT range.
 	minServoInterval = time.Millisecond
 	// No FR joint is rated faster (Cobots manual Table 2.1-1); a faster step is a jump, not a trajectory.
 	maxServoJointSpeedDegPerSec = 180.0
 	streamSettleTimeout         = 2 * time.Second
-	// How far a setpoint may fall behind its scheduled send time; later ones would reach the arm in a burst.
+	// Past this, catch-up setpoints would reach the arm in a burst.
 	maxStreamLate = 2 * maxServoInterval
 )
 
-// MoveThroughJointPositionsStreamed plays the trajectory as ServoJ setpoints.
-// Each setpoint is sent at the previous point's time with the gap as its
-// interval, so the arm reaches it at its own time.
 func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 	ctx context.Context,
 	batches <-chan []arm.TrajectoryPoint,
@@ -39,7 +36,7 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 
 	var (
 		prev    arm.TrajectoryPoint
-		started bool // the t=0 point has been accepted
+		started bool
 		moving  bool // a ServoJ may have gone out
 		anchor  time.Time
 	)
@@ -149,6 +146,7 @@ func (s *fairinoArm) servoBetween(ctx context.Context, anchor time.Time, from, t
 	fromDeg, toDeg := inputsToDeg(from.Positions), inputsToDeg(to.Positions)
 
 	for k := 1; k <= steps; k++ {
+		// Sent one step early with the step as its interval, so the arm arrives on schedule.
 		sendAt := anchor.Add(from.Time + step*time.Duration(k-1))
 		if late := time.Since(sendAt); late > maxStreamLate {
 			return fmt.Errorf("stream fell %v behind schedule before the point at %v", late.Round(time.Millisecond), to.Time)

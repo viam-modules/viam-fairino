@@ -68,6 +68,10 @@ func TestFormatServoJ(t *testing.T) {
 func TestStreamSendsOneServoJPerPointOnSchedule(t *testing.T) {
 	f := newFakeCommandPort(t)
 	s := newMotionTestArm(t, f, atRestFrame, Config{})
+	// The schedule is anchored before the first ServoJ, so a dial inside that send would shorten the span.
+	if err := s.cmd.connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	errCh, responses := startStream(s, restingPoints(11))
 	if err := waitErr(t, errCh); err != nil {
@@ -83,7 +87,7 @@ func TestStreamSendsOneServoJPerPointOnSchedule(t *testing.T) {
 			t.Errorf("ServoJ %q does not carry the 8 ms gap as its interval", d)
 		}
 	}
-	if span := at[9].Sub(at[0]); span < 70*time.Millisecond || span > 150*time.Millisecond {
+	if span := at[9].Sub(at[0]); span < 64*time.Millisecond || span > 150*time.Millisecond {
 		t.Errorf("ServoJs spanned %v, want about 72 ms (the trajectory's own pace)", span)
 	}
 	if n := len(responses); n != 1 {

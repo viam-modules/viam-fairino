@@ -494,7 +494,10 @@ func (s *fairinoArm) moveToJointPositionsOnce(ctx context.Context, positions []r
 	moveStart := time.Now()
 	s.logger.Debugw("moveToJointPositionsOnce: called", "positions_rad", positions)
 
-	targetDeg := inputsToDeg(positions)
+	var targetDeg [6]float64
+	for i := 0; i < 6; i++ {
+		targetDeg[i] = rdkutils.RadToDeg(positions[i])
+	}
 	s.logger.Debugw("moveToJointPositionsOnce: target", "target_deg", targetDeg)
 
 	// The controller validates desc_pos against the joint target, so it must be the real FK pose.
