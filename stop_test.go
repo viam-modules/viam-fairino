@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"sync"
@@ -29,6 +30,7 @@ type fakeCommandPort struct {
 	failFwdKinFrom int
 	slow           map[int]time.Duration
 	dropOnce       int
+	errcode        map[int]int
 }
 
 func newFakeCommandPort(t *testing.T) *fakeCommandPort {
@@ -74,6 +76,9 @@ func (f *fakeCommandPort) serve(conn net.Conn) {
 			if f.failFwdKinFrom > 0 && f.fwdKin >= f.failFwdKinFrom {
 				respID, respData = cmdIDScriptError, `[string "GetForwardKin()"]:1: robot errcode:154`
 			}
+		}
+		if code, ok := f.errcode[cmdID]; ok {
+			respID, respData = cmdIDScriptError, fmt.Sprintf(`[string "x"]:1: robot errcode:%d`, code)
 		}
 		delay := f.slow[cmdID]
 		if cmdID == f.dropOnce {
