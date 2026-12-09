@@ -553,6 +553,21 @@ func (c *commandClient) stop(ctx context.Context) error {
 	return err
 }
 
+// The zeros are the external axes and acc/vel/filterTime/posGain, which the manual marks unavailable.
+func formatServoJ(jointsDeg [6]float64, interval time.Duration) string {
+	return fmt.Sprintf("ServoJ(%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,0.000,0.000,0.000,0.000,0,0,%.4f,0,0)",
+		jointsDeg[0], jointsDeg[1], jointsDeg[2], jointsDeg[3], jointsDeg[4], jointsDeg[5], interval.Seconds())
+}
+
+// The arm reaches jointsDeg over interval.
+func (c *commandClient) servoJ(ctx context.Context, jointsDeg [6]float64, interval time.Duration) error {
+	resp, err := c.send(ctx, cmdIDServoJ, formatServoJ(jointsDeg, interval))
+	if err != nil {
+		return err
+	}
+	return parseErrcode(resp)
+}
+
 // Only records the gripper model; the end-tool RS-485 bus must still be enabled once in the WebApp or pendant.
 func (c *commandClient) setGripperConfig(ctx context.Context, company, device, softwareVersion, bus int) error {
 	data := fmt.Sprintf("SetGripperConfig(%d,%d,%d,%d)", company, device, softwareVersion, bus)
