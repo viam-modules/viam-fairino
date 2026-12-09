@@ -65,13 +65,22 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 		started bool // the t=0 point has been accepted
 		moving  bool // a ServoJ may have gone out
 		anchor  time.Time
+		timing  streamTiming
 	)
 	fail := func(err error) error {
 		if moving {
 			s.stopAfterFailure(ctx)
 		}
-		return err
+		// Callers stream several arms at once, so say which one failed.
+		return fmt.Errorf("%s: %w", s.Name().Name, err)
 	}
+	defer func() {
+		if moving {
+			s.logger.Infow("stream timing", "setpoints", timing.setpoints, "max_late", timing.maxLate,
+				"mean_servoj_reply", timing.meanReply(), "max_servoj_reply", timing.maxReply,
+				"replies_slower_than_step", timing.slowReplies)
+		}
+	}()
 
 	for {
 		var batch []arm.TrajectoryPoint
@@ -89,6 +98,7 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 				return nil
 			}
 			batch = b
+			timing.waited("the next batch")
 		}
 
 		for _, p := range batch {
@@ -110,7 +120,7 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 					}
 				}
 				moving = true
-				if err := s.servoBetween(ctx, anchor, prev, p); err != nil {
+				if err := s.servoBetween(ctx, anchor, prev, p, &timing); err != nil {
 					return fail(err)
 				}
 			}
@@ -174,7 +184,53 @@ func (s *fairinoArm) checkStreamPoint(ctx context.Context, started bool, prev, p
 	return nil
 }
 
-func (s *fairinoArm) servoBetween(ctx context.Context, anchor time.Time, from, to arm.TrajectoryPoint) error {
+// streamTiming tracks how close a stream runs to maxStreamLate, and why it fell behind if it did.
+type streamTiming struct {
+	setpoints   int
+	maxLate     time.Duration
+	totalReply  time.Duration
+	maxReply    time.Duration
+	slowReplies int // took longer than the gap to the next setpoint, so the next send started late
+	waitedOn    string
+	waitEnd     time.Time
+}
+
+func (t *streamTiming) waited(on string) {
+	t.waitedOn, t.waitEnd = on, time.Now()
+}
+
+func (t *streamTiming) replied(sent time.Time, step time.Duration) {
+	t.waited("the previous ServoJ reply")
+	reply := t.waitEnd.Sub(sent)
+	t.setpoints++
+	t.totalReply += reply
+	t.maxReply = max(t.maxReply, reply)
+	if reply > step {
+		t.slowReplies++
+	}
+}
+
+func (t *streamTiming) meanReply() time.Duration {
+	if t.setpoints == 0 {
+		return 0
+	}
+	return t.totalReply / time.Duration(t.setpoints)
+}
+
+// behind splits a late send into time still waiting on something past sendAt, and time after that
+// with the driver not running, which points at the host's CPU rather than the controller or caller.
+func (t *streamTiming) behind(sendAt time.Time, late, point time.Duration) error {
+	notRunning := late
+	var waited string
+	if d := t.waitEnd.Sub(sendAt); d > 0 {
+		waited = fmt.Sprintf("%v waiting on %s, ", d.Round(time.Millisecond), t.waitedOn)
+		notRunning -= d
+	}
+	return fmt.Errorf("stream fell %v behind schedule before the point at %v (%s%v with the driver not running)",
+		late.Round(time.Millisecond), point, waited, notRunning.Round(time.Millisecond))
+}
+
+func (s *fairinoArm) servoBetween(ctx context.Context, anchor time.Time, from, to arm.TrajectoryPoint, timing *streamTiming) error {
 	dt := to.Time - from.Time
 	steps := int(math.Ceil(float64(dt) / float64(maxServoInterval)))
 	step := dt / time.Duration(steps)
@@ -183,8 +239,10 @@ func (s *fairinoArm) servoBetween(ctx context.Context, anchor time.Time, from, t
 
 	for k := 1; k <= steps; k++ {
 		sendAt := anchor.Add(from.Time + step*time.Duration(k-1))
-		if late := time.Since(sendAt); late > maxStreamLate {
-			return fmt.Errorf("stream fell %v behind schedule before the point at %v", late.Round(time.Millisecond), to.Time)
+		late := time.Since(sendAt)
+		timing.maxLate = max(timing.maxLate, late)
+		if late > maxStreamLate {
+			return timing.behind(sendAt, late, to.Time)
 		}
 		if fr, ok, _ := s.status.latest(); ok {
 			if err := motionFault(fr); err != nil {
@@ -199,11 +257,13 @@ func (s *fairinoArm) servoBetween(ctx context.Context, anchor time.Time, from, t
 		// An ack later than this makes the next send late anyway, and the read ignores cancellation, so
 		// without a deadline a hung ack would hold off Stop for cmdReadTimeout.
 		ackCtx, cancel := context.WithDeadline(ctx, sendAt.Add(step+maxStreamLate))
+		sent := time.Now()
 		err := s.cmd.servoJ(ackCtx, target, interval)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("ServoJ toward the point at %v: %w", to.Time, err)
 		}
+		timing.replied(sent, step)
 		if !utils.SelectContextOrWait(ctx, time.Until(sendAt.Add(step))) {
 			return ctx.Err()
 		}

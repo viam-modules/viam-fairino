@@ -267,14 +267,53 @@ func TestStreamFailsWhenItFallsBehind(t *testing.T) {
 	batches <- []arm.TrajectoryPoint{joint1At(32*time.Millisecond, 1)}
 	close(batches)
 
-	if err := waitErr(t, errCh); err == nil || !strings.Contains(err.Error(), "behind schedule") {
-		t.Fatalf("got %v, want a behind-schedule error", err)
+	err := waitErr(t, errCh)
+	if err == nil || !strings.HasPrefix(err.Error(), "test: ") || !strings.Contains(err.Error(), "behind schedule") ||
+		!strings.Contains(err.Error(), "waiting on the next batch") {
+		t.Fatalf("got %v, want the arm's behind-schedule error blaming the late batch", err)
 	}
 	if n := f.count(cmdIDServoJ); n != 2 {
 		t.Errorf("sent %d ServoJs, want only the first batch's 2", n)
 	}
 	if cmds := f.commands(); cmds[len(cmds)-1] != cmdIDStop {
 		t.Errorf("last command was %d, want STOP; got %v", cmds[len(cmds)-1], cmds)
+	}
+}
+
+func TestStreamTimingBehindSplitsTheDelay(t *testing.T) {
+	sendAt := time.Now()
+	for _, tc := range []struct {
+		name    string
+		waitEnd time.Time
+		want    string
+	}{
+		{"reply came late", sendAt.Add(3 * time.Millisecond),
+			"(3ms waiting on the previous ServoJ reply, 19ms with the driver not running)"},
+		{"reply came on time", sendAt.Add(-time.Millisecond), "(22ms with the driver not running)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timing := streamTiming{waitedOn: "the previous ServoJ reply", waitEnd: tc.waitEnd}
+			err := timing.behind(sendAt, 22*time.Millisecond, 776*time.Millisecond)
+			want := "stream fell 22ms behind schedule before the point at 776ms " + tc.want
+			if err.Error() != want {
+				t.Errorf("got %q, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestStreamTimingCountsRepliesSlowerThanTheStep(t *testing.T) {
+	var timing streamTiming
+	if got := timing.meanReply(); got != 0 {
+		t.Errorf("mean reply with no setpoints is %v, want 0", got)
+	}
+	timing.replied(time.Now().Add(-20*time.Millisecond), 8*time.Millisecond)
+	timing.replied(time.Now(), 8*time.Millisecond)
+	if timing.setpoints != 2 || timing.slowReplies != 1 {
+		t.Errorf("got %d setpoints, %d slow replies; want 2, 1", timing.setpoints, timing.slowReplies)
+	}
+	if got := timing.meanReply(); got < 10*time.Millisecond || got > 15*time.Millisecond {
+		t.Errorf("mean reply is %v, want about 10ms", got)
 	}
 }
 
