@@ -645,3 +645,242 @@ func TestStreamedSetPercentOpenLatestWins(t *testing.T) {
 }
 
 var _ resource.Resource = (*fairinoGripper)(nil)
+
+type gripperReading struct {
+	motionDone, position uint8
+}
+
+func setGripperFrame(t *testing.T, g *fairinoGripper, r gripperReading) {
+	t.Helper()
+	fr := frameWith(t, r.motionDone, r.position)
+	fr.ReceivedAt = time.Now()
+	g.status.mu.Lock()
+	g.status.frame = fr
+	g.status.mu.Unlock()
+}
+
+func newPlaceholderTestGripper(t *testing.T, first gripperReading) *fairinoGripper {
+	t.Helper()
+	g := newTestGripper(t, frameWith(t, first.motionDone, first.position))
+	g.maxTime, g.openPos, g.grabPos = 30000, 100, 0
+	return g
+}
+
+func percentOpen(t *testing.T, g *fairinoGripper) float64 {
+	t.Helper()
+	got, err := g.PercentOpen(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// Sequences recorded on a real controller; the first reading is the one at send time.
+func TestPercentOpenIgnoresMoveStartPlaceholder(t *testing.T) {
+	const m, s, c = gripperMotionMoving, gripperMotionStopped, gripperMotionClamped
+	for _, tc := range []struct {
+		name     string
+		target   int
+		readings []gripperReading
+		want     []float64
+	}{
+		{
+			"1 to 100",
+			100,
+			[]gripperReading{{c, 1}, {m, 0}, {s, 0}, {s, 100}},
+			[]float64{0.01, 0.01, 0.01, 1},
+		},
+		{
+			"100 to 50",
+			50,
+			[]gripperReading{{s, 100}, {m, 0}, {m, 93}, {m, 61}, {s, 61}, {s, 50}},
+			[]float64{1, 1, 0.93, 0.61, 0.61, 0.5},
+		},
+		{
+			"1 to 100 slow",
+			100,
+			[]gripperReading{{c, 1}, {m, 0}, {m, 3}, {m, 20}, {m, 50}, {m, 93}, {s, 93}, {s, 100}},
+			[]float64{0.01, 0.01, 0.03, 0.2, 0.5, 0.93, 0.93, 1},
+		},
+		{
+			"50 to 0",
+			0,
+			[]gripperReading{{s, 50}, {m, 0}, {m, 43}, {m, 11}, {m, 1}, {c, 1}},
+			[]float64{0.5, 0.5, 0.43, 0.11, 0.01, 0.01},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newPlaceholderTestGripper(t, tc.readings[0])
+			g.recordPreMove(time.Now(), tc.target)
+			for i, r := range tc.readings {
+				setGripperFrame(t, g, r)
+				if got := percentOpen(t, g); math.Abs(got-tc.want[i]) > 1e-9 {
+					t.Errorf("reading %d %+v: got %v, want %v", i, r, got, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestPercentOpenPlaceholderWithoutFreshRecordIsRaw(t *testing.T) {
+	for _, r := range []gripperReading{{gripperMotionMoving, 0}, {gripperMotionStopped, 0}} {
+		g := newPlaceholderTestGripper(t, r)
+		if got := percentOpen(t, g); got != 0 {
+			t.Errorf("%+v no record: got %v, want 0", r, got)
+		}
+
+		g.preMove = preMovePosition{pos: 80, target: 100, sentAt: time.Now().Add(-time.Hour), ok: true}
+		if got := percentOpen(t, g); got != 0 {
+			t.Errorf("%+v stale record: got %v, want 0", r, got)
+		}
+	}
+
+	g := newPlaceholderTestGripper(t, gripperReading{gripperMotionMoving, 0})
+	g.preMove = preMovePosition{pos: 80, target: 100, sentAt: time.Now().Add(-time.Hour), ok: true}
+	g.recordPreMove(time.Now(), 100)
+	if got := percentOpen(t, g); got != 0 {
+		t.Errorf("stale record refreshed by a placeholder send: got %v, want 0", got)
+	}
+}
+
+func TestPercentOpenStoppedAtZeroWithTargetZeroIsReal(t *testing.T) {
+	g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 50})
+	g.recordPreMove(time.Now(), 0)
+	setGripperFrame(t, g, gripperReading{gripperMotionStopped, 0})
+	if got := percentOpen(t, g); got != 0 {
+		t.Errorf("got %v, want 0", got)
+	}
+}
+
+func TestPercentOpenSupersedeDuringPlaceholderKeepsPreMove(t *testing.T) {
+	for _, r := range []gripperReading{{gripperMotionMoving, 0}, {gripperMotionStopped, 0}} {
+		g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 100})
+		g.recordPreMove(time.Now().Add(-500*time.Millisecond), 50)
+		setGripperFrame(t, g, r)
+		sentAt := time.Now()
+		g.recordPreMove(sentAt, 30)
+		if want := (preMovePosition{pos: 100, target: 30, sentAt: sentAt, ok: true}); g.preMove != want {
+			t.Errorf("%+v: recorded %+v, want %+v", r, g.preMove, want)
+		}
+		if got := percentOpen(t, g); got != 1 {
+			t.Errorf("%+v: got %v, want 1", r, got)
+		}
+	}
+}
+
+func TestPercentOpenGenuineArrivalAtZero(t *testing.T) {
+	for _, r := range []gripperReading{
+		{gripperMotionStopped, 0},
+		{gripperMotionStopped, 1},
+		{gripperMotionClamped, 0},
+		{gripperMotionClamped, 1},
+	} {
+		g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 50})
+		g.recordPreMove(time.Now(), 0)
+		setGripperFrame(t, g, r)
+		if got, want := percentOpen(t, g), float64(r.position)/100; got != want {
+			t.Errorf("%+v: got %v, want %v", r, got, want)
+		}
+	}
+}
+
+// The wait polls every motionPollInterval; these timings leave several polls of margin.
+func startWait(t *testing.T, g *fairinoGripper, target int) (time.Time, chan error) {
+	t.Helper()
+	sentAt := time.Now()
+	g.recordPreMove(sentAt, target)
+	errCh := make(chan error, 1)
+	go func() { errCh <- g.waitForGripperMove(context.Background(), target, sentAt) }()
+	time.Sleep(5 * time.Millisecond)
+	setGripperFrame(t, g, gripperReading{gripperMotionMoving, 0})
+	time.Sleep(50 * time.Millisecond)
+	return sentAt, errCh
+}
+
+func assertWaiting(t *testing.T, errCh chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-errCh:
+		t.Fatalf("returned (%v) %s", err, what)
+	default:
+	}
+}
+
+func TestWaitForGripperMoveWaitsForPositionAfterStoppedFlag(t *testing.T) {
+	g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 100})
+	_, errCh := startWait(t, g, 50)
+	setGripperFrame(t, g, gripperReading{gripperMotionStopped, 61})
+	time.Sleep(150 * time.Millisecond)
+	assertWaiting(t, errCh, "on the stale stopped frame")
+	setGripperFrame(t, g, gripperReading{gripperMotionStopped, 50})
+	if err := waitErr(t, errCh); err != nil {
+		t.Fatal(err)
+	}
+	if g.preMove.ok {
+		t.Errorf("record not cleared after the wait: %+v", g.preMove)
+	}
+}
+
+func TestWaitForGripperMoveSettleBound(t *testing.T) {
+	g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 100})
+	_, errCh := startWait(t, g, 50)
+	setGripperFrame(t, g, gripperReading{gripperMotionStopped, 61})
+	ended := time.Now()
+	if err := waitErr(t, errCh); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(ended); d < gripperSettleTimeout || d > gripperSettleTimeout+300*time.Millisecond {
+		t.Errorf("returned %v after motion ended, want about %v", d, gripperSettleTimeout)
+	}
+}
+
+func TestWaitForGripperMoveClampedShortOfTargetReturnsImmediately(t *testing.T) {
+	g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 100})
+	_, errCh := startWait(t, g, 0)
+	setGripperFrame(t, g, gripperReading{gripperMotionClamped, 40})
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("did not return on a clamped frame")
+	}
+}
+
+func TestWaitForGripperMoveKeepsSupersedingRecord(t *testing.T) {
+	g := newPlaceholderTestGripper(t, gripperReading{gripperMotionStopped, 100})
+	_, errCh := startWait(t, g, 50)
+	newer := time.Now()
+	g.recordPreMove(newer, 30)
+	setGripperFrame(t, g, gripperReading{gripperMotionStopped, 50})
+	if err := waitErr(t, errCh); err != nil {
+		t.Fatal(err)
+	}
+	g.preMoveMu.Lock()
+	defer g.preMoveMu.Unlock()
+	if !g.preMove.ok || !g.preMove.sentAt.Equal(newer) || g.preMove.pos != 100 {
+		t.Errorf("superseding record lost: %+v", g.preMove)
+	}
+}
+
+func TestMoveGripperRecordsThenClearsPreMovePosition(t *testing.T) {
+	g, f := newSimGripper(t, 50, 1, -1)
+	errCh := make(chan error, 1)
+	go func() { errCh <- g.SetPercentOpen(context.Background(), 1, nil) }()
+	f.waitFor(t, cmdIDMoveGripper)
+	g.preMoveMu.Lock()
+	rec := g.preMove
+	g.preMoveMu.Unlock()
+	if !rec.ok || rec.pos != 50 || rec.target != 100 {
+		t.Errorf("recorded %+v, want pre-move 50 target 100", rec)
+	}
+	if err := waitErr(t, errCh); err != nil {
+		t.Fatal(err)
+	}
+	g.preMoveMu.Lock()
+	defer g.preMoveMu.Unlock()
+	if g.preMove.ok {
+		t.Errorf("record %+v not cleared after the move settled", g.preMove)
+	}
+}

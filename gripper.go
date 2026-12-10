@@ -84,6 +84,8 @@ const gripperStartGrace = time.Second
 
 const gripperTargetTolerance = 2
 
+const gripperSettleTimeout = 500 * time.Millisecond
+
 type fairinoGripper struct {
 	resource.AlwaysRebuild
 
@@ -114,6 +116,16 @@ type fairinoGripper struct {
 	moveSeq atomic.Uint64
 	moveMu  sync.Mutex
 	curMove *gripperMove
+
+	preMoveMu sync.Mutex
+	preMove   preMovePosition
+}
+
+type preMovePosition struct {
+	pos    int
+	target int
+	sentAt time.Time
+	ok     bool
 }
 
 type gripperMove struct {
@@ -226,6 +238,7 @@ func (g *fairinoGripper) moveGripperOnce(ctx context.Context, pos int) error {
 	speed, force := g.speed, g.force
 	g.speedForceMu.Unlock()
 	sentAt := time.Now()
+	g.recordPreMove(sentAt, pos)
 	if err := g.cmd.moveGripper(ctx, moveGripperParams{
 		Index:   gripperIndex,
 		Pos:     pos,
@@ -240,20 +253,93 @@ func (g *fairinoGripper) moveGripperOnce(ctx context.Context, pos int) error {
 	return g.waitForGripperMove(ctx, pos, sentAt)
 }
 
+// A move sent during another's placeholder phase keeps the earlier move's pre-move position.
+func (g *fairinoGripper) recordPreMove(sentAt time.Time, target int) {
+	fr, ok, _ := g.status.latest()
+	g.preMoveMu.Lock()
+	defer g.preMoveMu.Unlock()
+	switch {
+	case ok && fr.GripperValid && !g.isPlaceholderLocked(fr) &&
+		!(fr.GripperMotionDone == gripperMotionMoving && fr.GripperPosition == 0):
+		g.preMove = preMovePosition{pos: int(fr.GripperPosition), target: target, sentAt: sentAt, ok: true}
+	case g.preMoveFresh():
+		g.preMove.target, g.preMove.sentAt = target, sentAt
+	}
+}
+
+func (g *fairinoGripper) clearPreMove(sentAt time.Time) {
+	g.preMoveMu.Lock()
+	defer g.preMoveMu.Unlock()
+	if g.preMove.ok && g.preMove.sentAt.Equal(sentAt) {
+		g.preMove = preMovePosition{}
+	}
+}
+
+// The controller reports position 0 with motion "moving" for about a second at the start of
+// each move, whatever the fingers' real position; this substitutes the position before the move.
+// A move not sent by this module (e.g. from the pendant) has no record and passes through raw.
+func (g *fairinoGripper) fingerPosition(fr statusFrame) int {
+	g.preMoveMu.Lock()
+	defer g.preMoveMu.Unlock()
+	if g.isPlaceholderLocked(fr) {
+		return g.preMove.pos
+	}
+	return int(fr.GripperPosition)
+}
+
+// The stopped flag arrives about one frame before the final position, so a stopped frame can
+// still carry the move-start 0. Clamped and dropped frames carry the real position.
+// Callers hold preMoveMu.
+func (g *fairinoGripper) isPlaceholderLocked(fr statusFrame) bool {
+	if fr.GripperPosition != 0 || !g.preMoveFresh() {
+		return false
+	}
+	switch fr.GripperMotionDone {
+	case gripperMotionMoving:
+		return true
+	case gripperMotionStopped:
+		return g.preMove.target > gripperTargetTolerance
+	default:
+		return false
+	}
+}
+
+// Callers hold preMoveMu. Same bound as waitForGripperMove.
+func (g *fairinoGripper) preMoveFresh() bool {
+	return g.preMove.ok && time.Since(g.preMove.sentAt) <= time.Duration(g.maxTime)*time.Millisecond+moveAckMargin
+}
+
 // A stall on an object reports clamped, which ends the wait like reaching the target.
+// The stopped flag arrives about one frame before the final position, so a stopped frame
+// short of the target waits up to gripperSettleTimeout for the position to catch up.
 func (g *fairinoGripper) waitForGripperMove(ctx context.Context, pos int, sentAt time.Time) error {
 	deadline := sentAt.Add(time.Duration(g.maxTime)*time.Millisecond + moveAckMargin)
 	started := false
+	var endedAt time.Time
 	for {
 		if fr, ok, _ := g.status.latest(); ok && fr.GripperValid && fr.ReceivedAt.After(sentAt) {
-			if fr.GripperMotionDone == gripperMotionMoving {
+			atTarget := absInt(int(fr.GripperPosition)-pos) <= gripperTargetTolerance
+			switch {
+			case fr.GripperMotionDone == gripperMotionMoving:
 				started = true
-			} else if started || absInt(int(fr.GripperPosition)-pos) <= gripperTargetTolerance ||
-				time.Since(sentAt) >= gripperStartGrace {
+			case started:
+				if fr.GripperMotionDone == gripperMotionClamped || fr.GripperMotionDone == gripperMotionDropped || atTarget {
+					g.clearPreMove(sentAt)
+					return nil
+				}
+				if endedAt.IsZero() {
+					endedAt = time.Now()
+				} else if time.Since(endedAt) >= gripperSettleTimeout {
+					g.clearPreMove(sentAt)
+					return nil
+				}
+			case atTarget || time.Since(sentAt) >= gripperStartGrace:
+				g.clearPreMove(sentAt)
 				return nil
 			}
 		}
 		if time.Now().After(deadline) {
+			g.clearPreMove(sentAt)
 			return fmt.Errorf("gripper move to %d did not finish within %v", pos, deadline.Sub(sentAt))
 		}
 		if !utils.SelectContextOrWait(ctx, motionPollInterval) {
@@ -311,7 +397,7 @@ func (g *fairinoGripper) PercentOpen(ctx context.Context, extra map[string]any) 
 	if err != nil {
 		return 0, err
 	}
-	p := float64(int(fr.GripperPosition)-g.grabPos) / float64(g.openPos-g.grabPos)
+	p := float64(g.fingerPosition(fr)-g.grabPos) / float64(g.openPos-g.grabPos)
 	return math.Max(0, math.Min(1, p)), nil
 }
 
