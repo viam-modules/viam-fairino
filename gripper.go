@@ -86,6 +86,9 @@ const gripperTargetTolerance = 2
 
 const gripperSettleTimeout = 500 * time.Millisecond
 
+// After a send the feed keeps the old stopped frame for up to ~100 ms before the move starts.
+const gripperSendSettle = 300 * time.Millisecond
+
 type fairinoGripper struct {
 	resource.AlwaysRebuild
 
@@ -119,6 +122,10 @@ type fairinoGripper struct {
 
 	preMoveMu sync.Mutex
 	preMove   preMovePosition
+
+	// Last MoveGripper sent by this instance; zero if none.
+	lastSendMu sync.Mutex
+	lastSend   time.Time
 }
 
 type preMovePosition struct {
@@ -237,7 +244,12 @@ func (g *fairinoGripper) moveGripperOnce(ctx context.Context, pos int) error {
 	g.speedForceMu.Lock()
 	speed, force := g.speed, g.force
 	g.speedForceMu.Unlock()
+	err := g.waitControllerFree(ctx)
+	if err != nil {
+		return err
+	}
 	sentAt := time.Now()
+	g.noteSend(sentAt)
 	g.recordPreMove(sentAt, pos)
 	if err := g.cmd.moveGripper(ctx, moveGripperParams{
 		Index:   gripperIndex,
@@ -251,6 +263,53 @@ func (g *fairinoGripper) moveGripperOnce(ctx context.Context, pos int) error {
 		return err
 	}
 	return g.waitForGripperMove(ctx, pos, sentAt)
+}
+
+// Kept on a send error: the controller may still have accepted the move.
+func (g *fairinoGripper) noteSend(at time.Time) {
+	g.lastSendMu.Lock()
+	g.lastSend = at
+	g.lastSendMu.Unlock()
+}
+
+// The controller queues a MoveGripper sent while one is in flight, and holds its ack (and the
+// command connection shared with the arm) until the earlier move ends. Waiting here instead
+// keeps the call cancellable, so a superseded call is never sent and a stream collapses to
+// the newest target.
+func (g *fairinoGripper) waitControllerFree(ctx context.Context) error {
+	g.lastSendMu.Lock()
+	lastSend := g.lastSend
+	g.lastSendMu.Unlock()
+	bound := time.Duration(g.maxTime)*time.Millisecond + moveAckMargin
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fr, ok, _ := g.status.latest()
+		if gripperControllerFree(fr, ok && fr.GripperValid, lastSend, time.Now(), bound) {
+			return nil
+		}
+		if !utils.SelectContextOrWait(ctx, motionPollInterval) {
+			return ctx.Err()
+		}
+	}
+}
+
+// Moving covers start-up and travel: the controller queues rather than retargets, so the
+// in-flight move must end. A stopped frame within gripperSendSettle of the send is stale.
+func gripperControllerFree(fr statusFrame, frameOK bool, lastSend, now time.Time, bound time.Duration) bool {
+	switch {
+	case lastSend.IsZero() || !frameOK:
+		return true
+	case now.Sub(lastSend) >= bound:
+		return true
+	case !fr.ReceivedAt.After(lastSend):
+		return false
+	case fr.GripperMotionDone == gripperMotionMoving:
+		return false
+	default:
+		return fr.ReceivedAt.Sub(lastSend) >= gripperSendSettle
+	}
 }
 
 // A move sent during another's placeholder phase keeps the earlier move's pre-move position.

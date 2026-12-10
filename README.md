@@ -292,6 +292,12 @@ wait of the one in flight and sends its own target, so streaming `SetPercentOpen
 is latest-wins. `MoveGripper` is sent non-blocking, so the command connection
 shared with the arm is held only for its ack, not for the motion.
 
+A move is not sent until the controller has finished the previous one, because
+the controller queues a move sent mid-motion and holds the shared connection
+until the earlier move ends. Streamed `SetPercentOpen` calls therefore collapse
+to the newest target, and roughly one retarget per move duration is the
+practical ceiling.
+
 `{"command": "move", "position": <0-100>}` is deprecated and will be removed in a
 future release. It still works, runs through the same move as `SetPercentOpen`,
 and logs a warning the first time it is used. Every response also carries a

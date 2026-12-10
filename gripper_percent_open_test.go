@@ -619,9 +619,8 @@ func TestStreamedSetPercentOpenLatestWins(t *testing.T) {
 	for i := range n {
 		errs[i] = make(chan error, 1)
 		go func() { errs[i] <- g.SetPercentOpen(context.Background(), float64(i%2), nil) }()
-		for f.count(cmdIDMoveGripper) < i+1 {
-			time.Sleep(100 * time.Microsecond)
-		}
+		// Most calls are superseded at the send gate and never sent, so wait for entry, not the send.
+		waitEntered(t, g, uint64(i+1))
 	}
 	for i := range n - 1 {
 		if err := waitErr(t, errs[i]); !errors.Is(err, context.Canceled) {
