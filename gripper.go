@@ -319,7 +319,7 @@ func (g *fairinoGripper) recordPreMove(sentAt time.Time, target int) {
 	defer g.preMoveMu.Unlock()
 	switch {
 	case ok && fr.GripperValid && !g.isPlaceholderLocked(fr) &&
-		!(fr.GripperMotionDone == gripperMotionMoving && fr.GripperPosition == 0):
+		(fr.GripperMotionDone != gripperMotionMoving || fr.GripperPosition != 0):
 		g.preMove = preMovePosition{pos: int(fr.GripperPosition), target: target, sentAt: sentAt, ok: true}
 	case g.preMoveFresh():
 		g.preMove.target, g.preMove.sentAt = target, sentAt
