@@ -5,7 +5,7 @@ go 1.26.10
 require (
 	github.com/golang/geo v0.0.0-20230421003525-6adc56603217
 	go.viam.com/api v0.1.615
-	go.viam.com/rdk v1.18.1-0.20261204164914-94205a14eaea
+	go.viam.com/rdk v1.19.0
 	go.viam.com/utils v0.17.1
 	golang.org/x/sync v0.25.0
 )
