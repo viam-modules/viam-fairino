@@ -10,6 +10,7 @@ import (
 
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/resource"
 )
 
@@ -80,6 +81,7 @@ func newTestGripper(t *testing.T, fr statusFrame) *fairinoGripper {
 		name:     gripper.Named("test"),
 		logger:   logging.NewTestLogger(t),
 		status:   sc,
+		opMgr:    operation.NewSingleOperationManager(),
 		model:    model,
 		strokeMM: gripperStrokeMM,
 	}

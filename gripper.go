@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"math"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -97,6 +97,7 @@ type fairinoGripper struct {
 	host   string
 	cmd    *commandClient
 	status *statusClient
+	opMgr  *operation.SingleOperationManager
 
 	model    referenceframe.Model
 	strokeMM float64
@@ -113,13 +114,6 @@ type fairinoGripper struct {
 
 	deprecatedOnce sync.Once
 
-	// Counted from entry so IsMoving has no false gap during a supersede.
-	movesInFlight atomic.Int32
-	// Taken at entry so an older waiting call can never preempt or send after a newer one.
-	moveSeq atomic.Uint64
-	moveMu  sync.Mutex
-	curMove *gripperMove
-
 	preMoveMu sync.Mutex
 	preMove   preMovePosition
 
@@ -133,11 +127,6 @@ type preMovePosition struct {
 	target int
 	sentAt time.Time
 	ok     bool
-}
-
-type gripperMove struct {
-	cancel context.CancelFunc
-	done   chan struct{}
 }
 
 func newFairinoGripper(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (gripper.Gripper, error) {
@@ -169,6 +158,7 @@ func NewFairinoGripper(ctx context.Context, name resource.Name, conf *GripperCon
 		// Shared with the arm: 8080 accepts very few connections and 8083 only one client.
 		cmd:          acquireCommandClient(host, commandPort, logger),
 		status:       acquireStatusClient(ctx, host, statusPort, logger),
+		opMgr:        operation.NewSingleOperationManager(),
 		model:        model,
 		strokeMM:     strokeMM,
 		speed:        valueOr(conf.SpeedPercent, 50),
@@ -408,19 +398,13 @@ func (g *fairinoGripper) waitForGripperMove(ctx context.Context, pos int, sentAt
 }
 
 func (g *fairinoGripper) Open(ctx context.Context, extra map[string]any) error {
-	ctx, done, err := g.startMove(ctx)
-	if err != nil {
-		return err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 	return g.moveGripper(ctx, g.openPos)
 }
 
 func (g *fairinoGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	ctx, done, err := g.startMove(ctx)
-	if err != nil {
-		return false, err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 	if err := g.moveGripper(ctx, g.grabPos); err != nil {
 		return false, err
@@ -442,10 +426,7 @@ func (g *fairinoGripper) SetPercentOpen(ctx context.Context, percentOpen float64
 }
 
 func (g *fairinoGripper) moveTo(ctx context.Context, pos int) error {
-	ctx, done, err := g.startMove(ctx)
-	if err != nil {
-		return err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 	return g.moveGripper(ctx, pos)
 }
@@ -498,49 +479,8 @@ func (g *fairinoGripper) gripperFrame(ctx context.Context) (statusFrame, error) 
 	return fr, nil
 }
 
-func (g *fairinoGripper) startMove(ctx context.Context) (context.Context, func(), error) {
-	g.movesInFlight.Add(1)
-	seq := g.moveSeq.Add(1)
-	g.moveMu.Lock()
-	if g.moveSeq.Load() != seq {
-		g.moveMu.Unlock()
-		g.movesInFlight.Add(-1)
-		return nil, nil, context.Canceled
-	}
-	prev := g.curMove
-	ctx, cancel := context.WithCancel(ctx)
-	op := &gripperMove{cancel: cancel, done: make(chan struct{})}
-	g.curMove = op
-	g.moveMu.Unlock()
-
-	finish := func() {
-		cancel()
-		g.moveMu.Lock()
-		if g.curMove == op {
-			g.curMove = nil
-		}
-		g.moveMu.Unlock()
-		close(op.done)
-		g.movesInFlight.Add(-1)
-	}
-	if prev != nil {
-		prev.cancel()
-		select {
-		case <-prev.done:
-		case <-ctx.Done():
-			// Hold the slot until prev exits so a newer call still waits behind it.
-			go func() {
-				<-prev.done
-				finish()
-			}()
-			return nil, nil, ctx.Err()
-		}
-	}
-	return ctx, finish, nil
-}
-
 func (g *fairinoGripper) IsMoving(ctx context.Context) (bool, error) {
-	if g.movesInFlight.Load() > 0 {
+	if g.opMgr.OpRunning() {
 		return true, nil
 	}
 	fr, ok, _ := g.status.latest()
@@ -549,20 +489,8 @@ func (g *fairinoGripper) IsMoving(ctx context.Context) (bool, error) {
 
 // The controller has no gripper stop command; this cancels the in-flight call, not the motion.
 func (g *fairinoGripper) Stop(ctx context.Context, extra map[string]any) error {
-	g.moveSeq.Add(1)
-	g.moveMu.Lock()
-	op := g.curMove
-	g.moveMu.Unlock()
-	if op == nil {
-		return nil
-	}
-	op.cancel()
-	select {
-	case <-op.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	g.opMgr.CancelRunning(ctx)
+	return nil
 }
 
 func (g *fairinoGripper) Geometries(ctx context.Context, extra map[string]any) ([]spatialmath.Geometry, error) {
@@ -590,10 +518,7 @@ func (g *fairinoGripper) CurrentInputs(ctx context.Context) ([]referenceframe.In
 }
 
 func (g *fairinoGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
-	ctx, done, err := g.startMove(ctx)
-	if err != nil {
-		return err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 	for _, in := range inputs {
 		if err := g.moveGripper(ctx, int(inputsToPercent(in, g.strokeMM))); err != nil {
@@ -628,8 +553,6 @@ func (g *fairinoGripper) Status(ctx context.Context) (map[string]any, error) {
 
 func (g *fairinoGripper) Close(ctx context.Context) error {
 	_ = g.Stop(ctx, nil)
-	for g.movesInFlight.Load() > 0 && utils.SelectContextOrWait(ctx, motionPollInterval) {
-	}
 	releaseStatusClient(g.host, statusPort)
 	releaseCommandClient(g.host, commandPort)
 	return nil

@@ -30,7 +30,6 @@ type fakeCommandPort struct {
 	failFwdKinFrom int
 	slow           map[int]time.Duration
 	dropOnce       int
-	holdGripper    chan struct{}
 	errcode        map[int]int
 }
 
@@ -88,11 +87,7 @@ func (f *fakeCommandPort) serve(conn net.Conn) {
 			time.Sleep(delay)
 			return
 		}
-		hold := f.holdGripper
 		f.mu.Unlock()
-		if hold != nil && cmdID == cmdIDMoveGripper {
-			<-hold
-		}
 		time.Sleep(delay)
 		if _, err := conn.Write([]byte(encodeCmdFrame(cnt, respID, respData))); err != nil {
 			return

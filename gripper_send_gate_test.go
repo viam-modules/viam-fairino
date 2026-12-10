@@ -57,7 +57,7 @@ func newWatchedSimGripper(t *testing.T, start, step int) (*fairinoGripper, *fake
 	g.cmd = newCommandClient("127.0.0.1", f.port(), g.logger)
 	t.Cleanup(func() { _ = g.cmd.close() })
 	g.speed, g.force, g.maxTime, g.openPos, g.grabPos = 50, 50, 30000, 100, 0
-	sim := &gripperSim{f: f, pos: start, step: step, objectAt: -1}
+	sim := &gripperSim{f: f, pos: start, step: step}
 	w := &sendWatch{}
 	tickStatus(t, g.status, func(fr *statusFrame) {
 		n := f.count(cmdIDMoveGripper)
@@ -86,25 +86,21 @@ func TestSendGateCollapsesBurstToNewestTarget(t *testing.T) {
 	errA := make(chan error, 1)
 	go func() { errA <- g.SetPercentOpen(context.Background(), 1, nil) }()
 	f.waitFor(t, cmdIDMoveGripper)
-	waitEntered(t, g, 1)
 
+	// Each call cancels the one before it, which is parked at the gate behind A's move. The next
+	// call starts only once this one holds the operation, or opMgr could let the older one win.
 	const n = 20
-	errs := make([]chan error, n)
+	prev := errA
 	for i := range n {
-		errs[i] = make(chan error, 1)
-		go func() { errs[i] <- g.SetPercentOpen(context.Background(), float64(i+1)/100, nil) }()
-		waitEntered(t, g, uint64(i+2))
-	}
-
-	if err := waitErr(t, errA); !errors.Is(err, context.Canceled) {
-		t.Errorf("first call returned %v, want context.Canceled", err)
-	}
-	for i := range n - 1 {
-		if err := waitErr(t, errs[i]); !errors.Is(err, context.Canceled) {
-			t.Errorf("call %d returned %v, want context.Canceled", i, err)
+		errCh := make(chan error, 1)
+		go func() { errCh <- g.SetPercentOpen(context.Background(), float64(i+1)/100, nil) }()
+		if err := waitErr(t, prev); !errors.Is(err, context.Canceled) {
+			t.Errorf("call superseded by call %d returned %v, want context.Canceled", i, err)
 		}
+		waitOpRunning(t, g)
+		prev = errCh
 	}
-	if err := waitErr(t, errs[n-1]); err != nil {
+	if err := waitErr(t, prev); err != nil {
 		t.Fatalf("last call: %v", err)
 	}
 	if got := sentTargets(f); len(got) != 2 || got[0] != 100 || got[1] != n {
@@ -117,17 +113,25 @@ func TestSendGateCollapsesBurstToNewestTarget(t *testing.T) {
 	}
 }
 
+// A call superseding another holds no operation between the older call's exit and its own start.
+func waitOpRunning(t *testing.T, g *fairinoGripper) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !g.opMgr.OpRunning(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no gripper operation started")
+		}
+	}
+}
+
 // parkAtGate leaves call B waiting at the gate behind A's 1 s move, which is still in flight.
 func parkAtGate(t *testing.T, ctxB context.Context) (*fairinoGripper, *fakeCommandPort, chan error) {
 	t.Helper()
-	g, f := newSimGripper(t, 0, 1, -1)
+	g, f := newSimGripper(t, 0, 1)
 	errA := make(chan error, 1)
 	go func() { errA <- g.SetPercentOpen(context.Background(), 1, nil) }()
 	f.waitFor(t, cmdIDMoveGripper)
-	waitEntered(t, g, 1)
 	errB := make(chan error, 1)
 	go func() { errB <- g.SetPercentOpen(ctxB, 0.5, nil) }()
-	waitEntered(t, g, 2)
 	if err := waitErr(t, errA); !errors.Is(err, context.Canceled) {
 		t.Fatalf("A returned %v, want context.Canceled", err)
 	}
@@ -158,6 +162,7 @@ func TestSendGateParkedCallSuperseded(t *testing.T) {
 	start := time.Now()
 	go func() { errC <- g.SetPercentOpen(context.Background(), 0.3, nil) }()
 	assertPromptCancel(t, errB, start, f)
+	waitOpRunning(t, g)
 	if err := g.Stop(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +213,7 @@ func TestSendGateNoDelayWithoutPriorSend(t *testing.T) {
 		t.Errorf("gate took %v with no prior send", d)
 	}
 
-	g2, f := newSimGripper(t, 50, 5, -1)
+	g2, f := newSimGripper(t, 50, 5)
 	start = time.Now()
 	errCh := make(chan error, 1)
 	go func() { errCh <- g2.SetPercentOpen(context.Background(), 1, nil) }()
