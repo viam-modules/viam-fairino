@@ -165,7 +165,7 @@ string; set `model` explicitly only if the arm really is one of the above.
 | `activate_wait_ms` | int | no | Wait after activation for its homing motion to finish before a move is accepted. Default 3000. |
 | `speed_percent` / `force_percent` | int | no | `MoveGripper` speed/torque, 0-100. Default 50 each. |
 | `max_time_ms` | int | no | `MoveGripper` timeout. Default 30000. |
-| `open_position` / `grab_position` | int | no | Positions used by `Open()`/`Grab()`, 0-100. Defaults 100 and 0. |
+| `open_position` / `grab_position` | int | no | Positions used by `Open()`/`Grab()`, 0-100, and the 1.0/0.0 ends of `SetPercentOpen`. Defaults 100 and 0. Must differ. |
 | `stroke_mm` | float | no | Total finger travel, used to size the kinematic model. Default 145 (AG-105-145). |
 
 ### Gripper bring-up on the controller
@@ -270,20 +270,39 @@ controller's `MoveL` doesn't return its response frame until the motion
 segment itself completes (unlike `MoveJ`, whose ack just means "queued").
 Because the command port connection is shared with the gripper (see
 "Gripper methods" below), a `rotate_around_edge` call holds that shared
-connection for the whole rotation — same tradeoff this module already
-accepts for a blocking `MoveGripper`.
+connection for the whole rotation, so gripper moves queue behind it.
 
 ## Gripper methods
 
 | Method | Status |
 |---|---|
-| `Open` / `Grab` | ✅ blocking `MoveGripper` to the configured open/grab position |
+| `Open` / `Grab` | ✅ `MoveGripper` to the configured open/grab position; blocks until the status feed shows the fingers stopped |
+| `SetPercentOpen` | ✅ maps 0.0-1.0 linearly onto `grab_position`-`open_position` (default 0-100); blocks like `Open`/`Grab` and ends without error when the fingers stall on an object |
+| `PercentOpen` | ✅ live position from the status feed on the same scale, clamped to 0.0-1.0 |
+| `Properties` | ✅ `percent_open_supported: true` |
 | `IsHoldingSomething` | ✅ from the status feed's `gripper_motion_done` (DH encoding: 2 = clamped, 3 = clamped then dropped) |
 | `CurrentInputs` / `Kinematics` / `Geometries` | ✅ fingers render at the live gripper position |
 | `GoToInputs` | ✅ maps finger travel back to a percentage |
-| `IsMoving` | ✅ true while an `Open`/`Grab` is in flight |
-| `Stop` | ⚠️ cancels the in-flight call; the controller has no gripper-stop command |
-| `DoCommand` | ✅ `gripper_config`, `status`, `activate`, `deactivate`, `set_config`, `move`, `diag` |
+| `IsMoving` | ✅ true while a gripper move is in flight or the status feed reports the fingers moving |
+| `Stop` | ⚠️ cancels the in-flight call; the controller has no gripper-stop command, so the fingers finish their move |
+| `DoCommand` | ✅ `gripper_config`, `status`, `activate`, `deactivate`, `set_config`, `move` (deprecated), `diag` |
+
+A new move (`Open`, `Grab`, `SetPercentOpen`, `GoToInputs` or `move`) cancels the
+wait of the one in flight and sends its own target, so streaming `SetPercentOpen`
+is latest-wins. `MoveGripper` is sent non-blocking, so the command connection
+shared with the arm is held only for its ack, not for the motion.
+
+A move is not sent until the controller has finished the previous one, because
+the controller queues a move sent mid-motion and holds the shared connection
+until the earlier move ends. Streamed `SetPercentOpen` calls therefore collapse
+to the newest target, and roughly one retarget per move duration is the
+practical ceiling.
+
+`{"command": "move", "position": <0-100>}` is deprecated and will be removed in a
+future release. It still works, runs through the same move as `SetPercentOpen`,
+and logs a warning the first time it is used. Every response also carries a
+`deprecated` field with the same message. Use `SetPercentOpen` and
+`GetPercentOpen` instead.
 
 Gripper *commands* go to port 8080 (manual chapter 7.1: `SetGripperConfig`,
 `GetGripperConfig`, `ActGripper`, `MoveGripper`); gripper *state* comes from the
