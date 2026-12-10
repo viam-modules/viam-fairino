@@ -56,6 +56,12 @@ type Config struct {
 
 	// MoveJ blendT in ms (manual Table 2-1).
 	BlendTimeMs int `json:"blend_time_ms,omitempty"`
+
+	// 1 (most sensitive) to 10, for all joints (manual §5.4.4). nil leaves the controller's level alone.
+	CollisionLevel *int `json:"collision_level,omitempty"`
+
+	// nil or true sets the e-stop to Category 1b with Auto Enable; false turns Auto Enable off and leaves the category alone.
+	EStopAutoRecovery *bool `json:"estop_auto_recovery,omitempty"`
 }
 
 func (cfg *Config) Validate(path string) ([]string, []string, error) {
@@ -77,6 +83,11 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if v := cfg.BlendTimeMs; v < 0 || v > 500 {
 		return nil, nil, fmt.Errorf("%s: blend_time_ms must be between 0 and 500, got %d", path, v)
+	}
+	if cfg.CollisionLevel != nil {
+		if v := *cfg.CollisionLevel; v < 1 || v > 10 {
+			return nil, nil, fmt.Errorf("%s: collision_level must be between 1 and 10, got %d", path, v)
+		}
 	}
 
 	var deps, optionalDeps []string
@@ -118,6 +129,10 @@ type fairinoArm struct {
 
 	cancelCtx  context.Context
 	cancelFunc func()
+
+	manualMu   sync.Mutex
+	manualGen  uint64
+	manualExit *time.Timer
 }
 
 func newViamFairinoFairino(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (arm.Arm, error) {
@@ -130,6 +145,55 @@ func newViamFairinoFairino(ctx context.Context, deps resource.Dependencies, rawC
 }
 
 const detectModelTimeout = 5 * time.Second
+
+const setCollisionLevelTimeout = 5 * time.Second
+
+// applyCollisionLevel fails rather than warns: an arm left at a different collision level than
+// configured would trip, or fail to, unexpectedly.
+func applyCollisionLevel(ctx context.Context, cmd *commandClient, level *int) error {
+	if level == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, setCollisionLevelTimeout)
+	defer cancel()
+	if err := cmd.setAnticollision(ctx, *level); err != nil {
+		return fmt.Errorf("setting collision_level %d: %w", *level, err)
+	}
+	return nil
+}
+
+const setEStopRecoveryTimeout = 5 * time.Second
+
+// SetEmergencyStopParam mode 2 is Category 1b. The limits are what controllers still on the factory Category 0 had.
+const (
+	eStopCategory1b  = 2
+	eStopTimeLimitMs = 200
+	eStopDistLimitMm = 10
+)
+
+func (s *fairinoArm) applyEStopRecovery(ctx context.Context) error {
+	// Sent while e-stopped, SetEmergencyStopParam went unanswered and the controller then
+	// refused new command connections until a power cycle.
+	fr, ok, _ := s.status.latest()
+	if !ok {
+		return errors.New("no status frame to confirm the arm isn't e-stopped")
+	}
+	if fr.EmergencyStop {
+		return errors.New("the arm is e-stopped")
+	}
+	ctx, cancel := context.WithTimeout(ctx, setEStopRecoveryTimeout)
+	defer cancel()
+	autoEnable := s.cfg.EStopAutoRecovery == nil || *s.cfg.EStopAutoRecovery
+	if autoEnable {
+		if err := s.cmd.setEmergencyStopParam(ctx, eStopCategory1b, eStopTimeLimitMs, eStopDistLimitMm); err != nil {
+			return fmt.Errorf("SetEmergencyStopParam: %w", err)
+		}
+	}
+	if err := s.cmd.setEStopAutoEnable(ctx, autoEnable); err != nil {
+		return fmt.Errorf("SetEStopAutoEnable: %w", err)
+	}
+	return nil
+}
 
 func detectModel(ctx context.Context, cmd *commandClient, logger logging.Logger) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, detectModelTimeout)
@@ -185,6 +249,11 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	// Can't miss: modelName was validated or came from detectModel.
 	assets := modelRegistry[modelName]
 
+	if err := applyCollisionLevel(ctx, cmd, conf.CollisionLevel); err != nil {
+		cancelFunc()
+		return nil, err
+	}
+
 	var motionSvc motion.Service
 	if conf.Motion != "" {
 		motionSvc, err = motion.FromProvider(deps, conf.Motion)
@@ -218,6 +287,10 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 	defer cancel()
 	if _, err := s.status.waitForFrame(waitCtx); err != nil {
 		logger.CWarnw(ctx, "no initial status frame received", "host", host, "err", err)
+	}
+	// Warn rather than fail: unlike collision_level this is a default, and older firmware may lack the commands.
+	if err := s.applyEStopRecovery(ctx); err != nil {
+		logger.CWarnw(ctx, "estop_auto_recovery not applied; reconfigure the arm to retry", "err", err)
 	}
 
 	return s, nil
@@ -308,12 +381,12 @@ func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) 
 		}
 		return statusDump(fr), nil
 	case "enter_drag_mode":
-		if err := s.cmd.dragTeachSwitch(ctx, true); err != nil {
+		if err := s.SetManualMode(ctx, true, 0, nil); err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{"ok": true}, nil
 	case "exit_drag_mode":
-		if err := s.cmd.dragTeachSwitch(ctx, false); err != nil {
+		if err := s.SetManualMode(ctx, false, 0, nil); err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{"ok": true}, nil
@@ -731,6 +804,7 @@ func orDefaultInt(v, def int) int {
 }
 
 func (s *fairinoArm) Close(context.Context) error {
+	s.closeManualMode()
 	releaseStatusClient(s.host, statusPort)
 	releaseCommandClient(s.host, commandPort)
 	s.cancelFunc()
@@ -819,15 +893,7 @@ func (s *fairinoArm) MoveThroughJointPositionsStreamed(
 }
 
 func (s *fairinoArm) Properties(ctx context.Context, extra map[string]interface{}) (arm.Properties, error) {
-	return arm.Properties{SupportCartesianCommands: true}, nil
-}
-
-func (s *fairinoArm) SetManualMode(ctx context.Context, manualMode bool, enabledFor time.Duration, extra map[string]interface{}) error {
-	return rdkgrpc.UnimplementedError
-}
-
-func (s *fairinoArm) ManualMode(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	return false, rdkgrpc.UnimplementedError
+	return arm.Properties{SupportCartesianCommands: true, SupportManualMode: true}, nil
 }
 
 func (s *fairinoArm) Kinematics(ctx context.Context) (referenceframe.Model, error) {

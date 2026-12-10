@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"sync"
@@ -30,6 +31,7 @@ type fakeCommandPort struct {
 	slow           map[int]time.Duration
 	dropOnce       int
 	holdGripper    chan struct{}
+	errcode        map[int]int
 }
 
 func newFakeCommandPort(t *testing.T) *fakeCommandPort {
@@ -76,6 +78,9 @@ func (f *fakeCommandPort) serve(conn net.Conn) {
 				respID, respData = cmdIDScriptError, `[string "GetForwardKin()"]:1: robot errcode:154`
 			}
 		}
+		if code, ok := f.errcode[cmdID]; ok {
+			respID, respData = cmdIDScriptError, fmt.Sprintf(`[string "x"]:1: robot errcode:%d`, code)
+		}
 		delay := f.slow[cmdID]
 		if cmdID == f.dropOnce {
 			f.dropOnce = 0
@@ -103,6 +108,18 @@ func (f *fakeCommandPort) commands() []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.received)
+}
+
+func (f *fakeCommandPort) sent(cmdID int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for i, c := range f.received {
+		if c == cmdID {
+			out = append(out, f.data[i])
+		}
+	}
+	return out
 }
 
 func (f *fakeCommandPort) count(cmdID int) int {

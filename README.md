@@ -80,6 +80,29 @@ your workcell, leave `blend_time_ms` at 0 for motion-service-driven moves,
 or otherwise account for the corner-cutting in how the plan's waypoints are
 spaced.
 
+## E-stop behavior
+
+Fairino controllers ship with the e-stop on Category 0, which cuts arm power.
+After the button is released, every command fails with errcode 31 ("disconnect
+power and restart the control box") until the control box is power-cycled;
+`ResetAllError` and `RobotEnable` don't clear it.
+
+So by default the driver sets the e-stop to Category 1b (200 ms, 10 mm limits)
+with Auto Enable each time the arm is configured. It sends
+`SetEmergencyStopParam` (CMD_ID 840) and `SetEStopAutoEnable` (CMD_ID 1279),
+undocumented commands taken from the WebApp's safety page. Releasing the button
+then re-enables the arm, and it takes commands again with no power cycle or
+module restart.
+
+- Skipped with a warning if the arm is e-stopped while being configured: sent
+  then, the controller stopped answering. Reconfigure the arm after release to
+  apply it.
+- A failure is a warning, not a failed configure, since older firmware may not
+  have these commands.
+- `estop_auto_recovery: false` sends only `SetEStopAutoEnable(0)` (Manual
+  Enable) and leaves the category as is.
+- To change it by hand: WebApp → Initial → Safety → Emergency stop.
+
 ## Models
 
 This module provides the following model(s):
@@ -107,6 +130,8 @@ This module provides the following model(s):
 | `mesh_decimation_ratios` | []float | no | Only used when `use_urdf` is true; per-collision-mesh decimation ratios (document order). |
 | `motion` | string | no | Name of the `motion.Service` `MoveToPosition` delegates to. Defaults to this robot's `"builtin"` motion service if available (optional dependency); naming one explicitly makes it a hard dependency instead. See the Cartesian motion section above. |
 | `blend_time_ms` | int | no | `MoveJ`'s non-blocking `blendT` field, 0-500. Default 0 (disabled): every waypoint decelerates to a full stop before the next, the original behavior. A nonzero value blends through every waypoint but the last in a multi-waypoint move (`MoveThroughJointPositions`, and therefore `GoToInputs`/`MoveToPosition` too, since both delegate to it) instead of stopping at each — see the blending caveat below. |
+| `collision_level` | int | no | Collision detection level for all six joints, 1-10, where 1 is the most sensitive. Set with `SetAnticollision()` (manual §5.4.4) when the arm is configured, and saved on the controller, so removing the attribute keeps the last level. Unset leaves the controller's level alone. The arm fails to configure if the controller rejects the level. |
+| `estop_auto_recovery` | bool | no | Unset or `true` sets the e-stop to Category 1b with Auto Enable when the arm is configured, so releasing it doesn't need a power cycle. `false` turns Auto Enable off and leaves the category alone. See [E-stop behavior](#e-stop-behavior). |
 
 The controller's ports are fixed by firmware (status 8083, commands 8080) and
 are not configurable. Both the arm and the gripper speak only these two
@@ -186,12 +211,29 @@ go run ./cmd/fairino-test -host <ip> gripper open|close|move <0-100>
 | `EndPosition` | ✅ via forward kinematics — see its doc comment for a still-open design question (device-reported pose vs. FK) |
 | `Stop` | sends `STOP` and returns once the joints stop moving |
 | `MoveThroughJointPositionsStreamed` | not implemented (returns gRPC `Unimplemented`) |
-| `Properties` | Cartesian commands supported (via `MoveToPosition`'s motion service); manual mode not |
-| `SetManualMode` / `ManualMode` | not implemented (returns gRPC `Unimplemented`); use the `enter_drag_mode`/`exit_drag_mode` DoCommands |
+| `Properties` | Cartesian commands (via `MoveToPosition`'s motion service) and manual mode supported |
+| `SetManualMode` / `ManualMode` | the controller's drag-teach (free-drive) mode (see below) |
 
 If the status connection drops, the implemented methods return the connection
 error rather than stale data, and `Status` reports the resource unhealthy. The
 reader reconnects automatically with backoff.
+
+## Manual mode
+
+`SetManualMode` switches the controller's drag-teach (free-drive) mode with
+`DragTeachSwitch` (CMD_ID 333), the undocumented command the WebApp's drag toggle
+sends. The manual's `SetDragMode3Param` needs joint-torque-sensor calibration and
+never enters drag mode.
+
+- Entering is refused while a move is running or the arm is moving. Re-entering
+  while already in drag mode is allowed, e.g. to restart the time limit.
+- With `enabledFor` > 0 the arm leaves drag mode after that long, or when the
+  resource closes, whichever comes first.
+- `ManualMode` reads the controller's robot mode, so it also sees drag mode
+  entered from the WebApp.
+
+Drag mode holds the arm against gravity using the payload configured on the
+controller; if that doesn't match what's on the flange, the arm drifts.
 
 ## DoCommand
 
@@ -201,8 +243,9 @@ positions/torques, device-reported TCP pose, digital IO, force/torque sensor
 data, e-stop, motion-done, and frame diagnostics (`payload_len`,
 `frame_count`). Useful for bring-up and debugging.
 
-`{"command": "enter_drag_mode"}` / `{"command": "exit_drag_mode"}` toggle the
-controller's drag-teach (free-drive) mode. This uses an undocumented command
+`{"command": "enter_drag_mode"}` / `{"command": "exit_drag_mode"}` do the same as
+`SetManualMode(true)` / `SetManualMode(false)`
+with no time limit.
 
 `{"command": "rotate_around_edge", "degrees": <float>, "axis": "x"|"y"|"z" (optional, default "x"), "speed": <float, optional, default 100>}`
 rotates the TCP in place around the origin of the currently-active tool
