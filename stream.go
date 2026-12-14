@@ -133,11 +133,8 @@ func (s *viamFairinoFairino) checkStreamPoint(ctx context.Context, started bool,
 	if len(p.Positions) != 6 {
 		return fmt.Errorf("trajectory point at %v has %d joint positions, arm has 6", p.Time, len(p.Positions))
 	}
-	for i, lim := range s.model.DoF() {
-		if p.Positions[i] < lim.Min || p.Positions[i] > lim.Max {
-			return fmt.Errorf("trajectory point at %v puts joint %d at %.2f°, outside [%.2f°, %.2f°]", p.Time, i+1,
-				rdkutils.RadToDeg(p.Positions[i]), rdkutils.RadToDeg(lim.Min), rdkutils.RadToDeg(lim.Max))
-		}
+	if err := s.checkJointLimits(p.Positions); err != nil {
+		return fmt.Errorf("trajectory point at %v %w", p.Time, err)
 	}
 
 	if !started {
@@ -173,6 +170,16 @@ func (s *viamFairinoFairino) checkStreamPoint(ctx context.Context, started bool,
 		if speed := math.Abs(to[i]-from[i]) / dt.Seconds(); speed > maxServoJointSpeedDegPerSec {
 			return fmt.Errorf("trajectory point at %v moves joint %d at %.0f°/s, faster than %.0f°/s",
 				p.Time, i+1, speed, maxServoJointSpeedDegPerSec)
+		}
+	}
+	return nil
+}
+
+func (s *viamFairinoFairino) checkJointLimits(in []referenceframe.Input) error {
+	for i, lim := range s.model.DoF() {
+		if in[i] < lim.Min || in[i] > lim.Max {
+			return fmt.Errorf("puts joint %d at %.2f°, outside [%.2f°, %.2f°]", i+1,
+				rdkutils.RadToDeg(in[i]), rdkutils.RadToDeg(lim.Min), rdkutils.RadToDeg(lim.Max))
 		}
 	}
 	return nil

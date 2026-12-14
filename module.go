@@ -4,10 +4,10 @@
 // A statusClient (status.go) reads the controller's 8083 status broadcast
 // and backs the read-only arm.Arm methods (JointPositions, CurrentInputs,
 // IsMoving, Status, DoCommand status dump). A commandClient (command.go)
-// sends motion commands on the controller's 8080 command port, via the
-// shared moveToJointPositionsOnce primitive: MoveToJointPositions calls it
-// directly for a single target, MoveThroughJointPositions loops it for a
-// multi-waypoint sequence, and GoToInputs delegates to
+// sends motion commands on the controller's 8080 command port:
+// MoveToJointPositions sends a single MoveJ (moveToJointPositionsOnce),
+// MoveThroughJointPositions plays a timed path through its waypoints as a
+// ServoJ stream (path.go, stream.go), and GoToInputs delegates to
 // MoveThroughJointPositions. MoveToPosition (Cartesian moves) delegates to a
 // motion.Service (this robot's default "builtin" service unless Config.Motion
 // names another one) rather than planning IK itself — mirrors
@@ -102,6 +102,8 @@ type Config struct {
 	// (unset) defaults to 20, matching fairino-python-sdk's own MoveJ
 	// default (vel=20.0) — not otherwise documented as a controller-side
 	// default, so this module picks the same value the vendor SDK does.
+	// MoveThroughJointPositions applies the same percent to the model's
+	// rated joint speeds when its caller sets no limits.
 	JointSpeedPercent int `json:"joint_speed_percent,omitempty"`
 
 	// UseURDF selects the selected model's on-disk URDF as the kinematics
@@ -128,11 +130,11 @@ type Config struct {
 	// fails if that named service isn't available.
 	Motion string `json:"motion,omitempty"`
 
-	// BlendTimeMs is MoveJ's non-blocking "blendT" (manual Table 2-1), used
-	// for every waypoint but the last in a multi-waypoint move
-	// (MoveThroughJointPositions, and GoToInputs/MoveToPosition which
-	// delegate to it). Zero (default) disables blending: every waypoint
-	// stops fully, matching this module's pre-blending behavior. Range
+	// BlendTimeMs, when set, makes MoveThroughJointPositions (and
+	// GoToInputs/MoveToPosition, which delegate to it) send a MoveJ per
+	// waypoint with this as its non-blocking "blendT" (manual Table 2-1),
+	// every waypoint but the last blending into the next, instead of
+	// following a timed path. Zero (default) follows the path. Range
 	// [0,500]; see README for the IK "cut corner" caveat.
 	BlendTimeMs int `json:"blend_time_ms,omitempty"`
 }
@@ -203,6 +205,9 @@ type viamFairinoFairino struct {
 	// VIAM_MODULE_ROOT) that Get3DModels serves from — set from the model's
 	// modelRegistry entry at construction.
 	meshVisualDir string
+
+	// ratedJointSpeedDeg is the model's rated joint speeds (°/s); path moves default to a percent of them.
+	ratedJointSpeedDeg [6]float64
 
 	// motion is the motion.Service MoveToPosition delegates to; nil if none
 	// was available (see Config.Motion's doc comment and MoveToPosition's).
@@ -334,6 +339,8 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		moveToPosOps:  operation.NewSingleOperationManager(),
 		cancelCtx:     cancelCtx,
 		cancelFunc:    cancelFunc,
+
+		ratedJointSpeedDeg: assets.ratedJointSpeedDeg,
 	}
 	cmdOwned = true // s now owns cmd; its Close releases it
 	// Wait for the first status frame so early API calls don't race the
@@ -593,7 +600,7 @@ const blendTBlocking = -1
 // returning ctx.Err(), mirroring viam-dobot's cancellation handling.
 //
 // Shared by MoveToJointPositions (always blendTBlocking) and
-// MoveThroughJointPositions (chooses blendT per waypoint). Deliberately does
+// moveThroughBlended (chooses blendT per waypoint). Deliberately does
 // NOT call s.opMgr.New itself: operation.SingleOperationManager cancels the
 // previous operation the moment a new one starts, so if this were called
 // per-waypoint from inside a loop that's already under one opMgr operation,
@@ -625,9 +632,7 @@ func (s *viamFairinoFairino) moveToJointPositionsOnce(ctx context.Context, posit
 	// controller validates this against the joint target, so it must be the
 	// real forward-kinematics pose for targetDeg, not a placeholder. Fetched
 	// from the controller itself (GetForwardKin) rather than computed from
-	// s.model — this is proven working on hardware, and MoveToPosition
-	// (which now has a real kinematic model available) still routes through
-	// this same path via MoveThroughJointPositions, so there was no reason
+	// s.model — this is proven working on hardware, so there was no reason
 	// to change it.
 	targetPose, err := s.cmd.getForwardKin(ctx, targetDeg)
 	if err != nil {
@@ -1041,30 +1046,67 @@ func (s *viamFairinoFairino) MoveToPosition(ctx context.Context, pose spatialmat
 	return err
 }
 
-// MoveThroughJointPositions moves the arm's joints through the given
-// positions in order, via moveToJointPositionsOnce per waypoint.
-//
-// options (MaxVelRads/MaxAccRads) isn't consumed: this module's command
-// protocol only has a single fixed per-config speed (Config.JointSpeedPercent).
-//
-// Blending: with Config.BlendTimeMs nonzero and more than one waypoint, every
-// waypoint but the last blends (non-blocking, no completion wait); the last
-// always blocks, so this still only returns once the arm is at rest at the
-// final target. Applies equally to GoToInputs/MoveToPosition's IK-planned
-// trajectories, since they delegate here too — see the README for the
-// resulting "cut corner" caveat.
+// MoveThroughJointPositions moves the arm through positions without stopping between them: it times a
+// straight-line path through every waypoint within the joint speed and acceleration limits (see
+// pathLimits) and plays it as a ServoJ stream. With Config.BlendTimeMs set it sends blended MoveJs
+// instead, which can cut corners (see the README).
 func (s *viamFairinoFairino) MoveThroughJointPositions(ctx context.Context, positions [][]referenceframe.Input, options *arm.MoveOptions, extra map[string]interface{}) error {
 	ctx, done := s.opMgr.New(ctx)
 	defer done()
+	if s.cfg.BlendTimeMs > 0 {
+		return s.moveThroughBlended(ctx, positions)
+	}
+
+	vel, acc, err := s.pathLimits(options)
+	if err != nil {
+		return err
+	}
+	for i, p := range positions {
+		if len(p) != 6 {
+			return fmt.Errorf("waypoint %d/%d has %d joint positions, arm has 6", i+1, len(positions), len(p))
+		}
+		if err := s.checkJointLimits(p); err != nil {
+			return fmt.Errorf("waypoint %d/%d %w", i+1, len(positions), err)
+		}
+	}
+	fr, err := s.latestFrame(ctx)
+	if err != nil {
+		return fmt.Errorf("reading current joints: %w", err)
+	}
+	if !fr.MotionDone {
+		// The path starts where the arm is; an arm still coasting from a cancelled move would be pulled back.
+		if err := s.waitForRest(ctx); err != nil {
+			return fmt.Errorf("not starting the path while the arm is moving: %w", err)
+		}
+		if fr, err = s.latestFrame(ctx); err != nil {
+			return fmt.Errorf("reading current joints: %w", err)
+		}
+	}
+	waypoints := make([][6]float64, 0, len(positions)+1)
+	waypoints = append(waypoints, fr.JointDegs)
+	for _, p := range positions {
+		waypoints = append(waypoints, inputsToDeg(p))
+	}
+	points := timePath(waypoints, vel, acc)
+	if points == nil {
+		return nil
+	}
+
+	batches := make(chan []arm.TrajectoryPoint, 1)
+	batches <- points
+	close(batches)
+	return s.MoveThroughJointPositionsStreamed(ctx, batches, make(chan arm.Response, 1), nil)
+}
+
+// moveThroughBlended sends a MoveJ per waypoint, each but the last blending into the next.
+func (s *viamFairinoFairino) moveThroughBlended(ctx context.Context, positions [][]referenceframe.Input) error {
 	for i, goal := range positions {
-		// The last waypoint always blocks; intermediate waypoints blend when
-		// Config.BlendTimeMs is set, otherwise they block too.
-		blendT := float64(blendTBlocking)
-		if s.cfg.BlendTimeMs > 0 && i < len(positions)-1 {
-			blendT = float64(s.cfg.BlendTimeMs)
+		blendT := float64(s.cfg.BlendTimeMs)
+		if i == len(positions)-1 {
+			blendT = blendTBlocking
 		}
 		if err := s.moveToJointPositionsOnce(ctx, goal, blendT); err != nil {
-			if i > 0 && s.cfg.BlendTimeMs > 0 {
+			if i > 0 {
 				s.stopAfterFailure(ctx)
 			}
 			return fmt.Errorf("waypoint %d/%d: %w", i+1, len(positions), err)

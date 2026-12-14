@@ -153,6 +153,8 @@ func newMotionTestArm(t *testing.T, f *fakeCommandPort, fr statusFrame, cfg Conf
 		cmd:          cmd,
 		opMgr:        operation.NewSingleOperationManager(),
 		moveToPosOps: operation.NewSingleOperationManager(),
+
+		ratedJointSpeedDeg: modelRegistry[ModelFR20].ratedJointSpeedDeg,
 	}
 }
 
@@ -225,13 +227,15 @@ func TestStopCancelsMoveToJointPositions(t *testing.T) {
 	}
 }
 
-func TestStopCancelsGoToInputsBeforeNextWaypoint(t *testing.T) {
+func TestStopCancelsGoToInputs(t *testing.T) {
 	f := newFakeCommandPort(t)
-	s := newMotionTestArm(t, f, movingFrame, Config{})
+	s := newMotionTestArm(t, f, atRestFrame, Config{})
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.GoToInputs(context.Background(), zeroJoints(), zeroJoints()) }()
-	f.waitFor(t, cmdIDMoveJ)
+	go func() {
+		errCh <- s.GoToInputs(context.Background(), degToInputs([]float64{10, 0, 0, 0, 0, 0}), degToInputs([]float64{10, 10, 0, 0, 0, 0}))
+	}()
+	f.waitFor(t, cmdIDServoJ)
 
 	if err := s.Stop(context.Background(), nil); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -239,11 +243,8 @@ func TestStopCancelsGoToInputsBeforeNextWaypoint(t *testing.T) {
 	if err := waitErr(t, errCh); !errors.Is(err, context.Canceled) {
 		t.Errorf("GoToInputs returned %v, want context.Canceled", err)
 	}
-	if n := f.count(cmdIDMoveJ); n != 1 {
-		t.Errorf("sent %d MoveJs, want 1 (the second waypoint must not go out); got %v", n, f.commands())
-	}
-	if f.count(cmdIDStop) == 0 {
-		t.Errorf("no STOP sent; got %v", f.commands())
+	if cmds := f.commands(); cmds[len(cmds)-1] != cmdIDStop {
+		t.Errorf("last command was %d, want STOP; got %v", cmds[len(cmds)-1], cmds)
 	}
 }
 

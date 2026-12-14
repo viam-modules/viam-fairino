@@ -60,25 +60,28 @@ value, and self-corrects if it changes. Set `tool_num` explicitly only if
 you need to pin a specific tool and are sure nothing else (pendant, WebApp,
 another client) will change the controller's active tool out from under it.
 
-## Waypoint blending (`blend_time_ms`)
+## Multi-waypoint moves
 
-By default, a multi-waypoint move (`MoveThroughJointPositions`, and
-therefore `GoToInputs`/`MoveToPosition` too, since both delegate to it)
-decelerates to a full stop at every waypoint before starting the next —
-this can look jerky. Setting `blend_time_ms` (1-500) makes every waypoint
-but the last blend into the next instead of stopping, using the
-controller's own motion queue. The last waypoint always stops, so the overall call
-still only returns once the arm is physically at rest at its final target.
+`MoveThroughJointPositions` (and therefore `GoToInputs`/`MoveToPosition`,
+since both delegate to it) does not stop at each waypoint. It times a path
+that moves in a straight line between waypoints and passes through every
+one, so it stays on the path a motion plan was collision-checked along, and
+plays it as a `ServoJ` stream (see `MoveThroughJointPositionsStreamed`). It
+slows only where the path bends, as far as needed to turn within the joint
+acceleration limits; it returns once the arm is at rest at the final
+waypoint. If the arm is still moving when it's called (say, coasting from a
+cancelled move), it waits for the arm to stop first.
 
-**This applies uniformly, including to IK-planned trajectories.** There is
-no separate code path for `GoToInputs`/`MoveToPosition` — if `blend_time_ms`
-is set, it blends through those waypoints too. For a motion-service plan
-that was computed to be collision-aware, blending can "cut the corner" at
-an intermediate waypoint instead of passing through it exactly, which may
-not preserve the clearances the plan was computed for. If that matters for
-your workcell, leave `blend_time_ms` at 0 for motion-service-driven moves,
-or otherwise account for the corner-cutting in how the plan's waypoints are
-spaced.
+Each joint's speed limit defaults to `joint_speed_percent` of the model's
+rated speed (FR20: 120°/s for J1-J3, 180°/s for J4-J6; FR5: 180°/s; FR5-WML:
+150°/s for J1-J3, 180°/s for J4-J6), and its acceleration limit to whatever
+reaches that speed in 0.5 s. A caller's `MoveOptions` speed and acceleration
+limits replace these; a TCP speed limit is refused.
+
+Setting `blend_time_ms` (1-500) instead sends one `MoveJ` per waypoint, each
+but the last blending into the next through the controller's own motion
+queue. Blending can "cut the corner" at a waypoint instead of passing through
+it, which may not keep the clearances a motion plan was computed for.
 
 ## Models
 
@@ -102,11 +105,11 @@ This module provides the following model(s):
 | `model` | string | no | Which robot's kinematics/meshes to load: `"fr5"` (standard FR5), `"fr5-wml"` (long-reach FR5-WML), or `"fr20"` (FR20). Defaults to auto-detection via the controller's `GetSoftwareVersion`, which requires the robot to be reachable at startup — see "Supported robot models" below. |
 | `tool_num` | int | no | Tool coordinate frame, 0-14, used for `MoveJ`'s toolNum field. Defaults to whatever tool is **currently active on the controller** (read live from the status feed) rather than a fixed value — see "Tool frame" below for why. |
 | `workpiece_num` | int | no | Workpiece coordinate frame, 0-14, used for `MoveJ`'s workPieceNum field. Default 0 (base workpiece). |
-| `joint_speed_percent` | int | no | `MoveJ`'s speed field, 1-100. Default 20 (matches `fairino-python-sdk`'s own `MoveJ` default). |
+| `joint_speed_percent` | int | no | `MoveJ`'s speed field, 1-100. Default 20 (matches `fairino-python-sdk`'s own `MoveJ` default). Also the default joint speed for `MoveThroughJointPositions`, as a percent of each joint's rated speed — see "Multi-waypoint moves". |
 | `use_urdf` | bool | no | Use the selected model's on-disk URDF (`arm/fr5.urdf`, `arm/fr5wml.urdf`, or `arm/fr20.urdf`) as the kinematics source instead of the default embedded JSON. Requires `VIAM_MODULE_ROOT` to be set (true for a normal deployment). JSON is the default because it's the only one the Viam app's joint-limit sliders currently parse correctly. |
 | `mesh_decimation_ratios` | []float | no | Only used when `use_urdf` is true; per-collision-mesh decimation ratios (document order). |
 | `motion` | string | no | Name of the `motion.Service` `MoveToPosition` delegates to. Defaults to this robot's `"builtin"` motion service if available (optional dependency); naming one explicitly makes it a hard dependency instead. See the Cartesian motion section above. |
-| `blend_time_ms` | int | no | `MoveJ`'s non-blocking `blendT` field, 0-500. Default 0 (disabled): every waypoint decelerates to a full stop before the next, the original behavior. A nonzero value blends through every waypoint but the last in a multi-waypoint move (`MoveThroughJointPositions`, and therefore `GoToInputs`/`MoveToPosition` too, since both delegate to it) instead of stopping at each — see the blending caveat below. |
+| `blend_time_ms` | int | no | `MoveJ`'s non-blocking `blendT` field, 0-500. Default 0: `MoveThroughJointPositions` follows a timed path through its waypoints. A nonzero value sends a blended `MoveJ` per waypoint instead — see "Multi-waypoint moves" for the corner-cutting caveat. |
 
 The controller's ports are fixed by firmware (status 8083, commands 8080) and
 are not configurable. Both the arm and the gripper speak only these two
@@ -179,7 +182,7 @@ go run ./cmd/fairino-test -host <ip> gripper open|close|move <0-100>
 | `Status` | ✅ connection health + decoded controller state |
 | `DoCommand` | ✅ `{"command": "status"}`, `"enter_drag_mode"`, `"exit_drag_mode"`, `"rotate_around_edge"` (see below) |
 | `MoveToJointPositions` | ✅ single blocking `MoveJ` |
-| `MoveThroughJointPositions` | ✅ loops `MoveToJointPositions`' underlying mechanics per waypoint; blends through intermediate waypoints when `blend_time_ms` is set (see below) |
+| `MoveThroughJointPositions` | a timed path through every waypoint, played as a `ServoJ` stream without stopping between waypoints; blended `MoveJ`s when `blend_time_ms` is set (see "Multi-waypoint moves") |
 | `MoveToPosition` | ✅ via a `motion.Service` (see the "frame" config requirement above) — IK-solved, self-collision-checked joint trajectory, never a direct Cartesian command to the controller |
 | `GoToInputs` | ✅ delegates to `MoveThroughJointPositions` (this is what the motion service's plan executor actually calls) |
 | `Kinematics` / `Geometries` / `Get3DModels` | ✅ real kinematic model (see the mesh/mass-inertia accuracy caveat above) |

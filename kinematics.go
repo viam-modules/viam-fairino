@@ -45,6 +45,8 @@ type modelAssets struct {
 	kinematicsJSON     []byte
 	meshVisualDir      string
 	numCollisionMeshes int
+	// ratedJointSpeedDeg is each joint's rated top speed (°/s), from vendor spec listings.
+	ratedJointSpeedDeg [6]float64
 }
 
 // modelRegistry maps a Config.Model value to its assets. Adding a model is a
@@ -57,6 +59,8 @@ var modelRegistry = map[string]modelAssets{
 		kinematicsJSON:     fr5wmlKinematicsJSON,
 		meshVisualDir:      "arm/meshes/fr5wml/visual",
 		numCollisionMeshes: 7,
+		// The catalogue lists 150 and 180°/s for this model; the lower is assumed for J1-J3.
+		ratedJointSpeedDeg: [6]float64{150, 150, 150, 180, 180, 180},
 	},
 	ModelFR5: {
 		// The vendor's official fairino5_v6 SolidWorks export with real CAD
@@ -65,6 +69,7 @@ var modelRegistry = map[string]modelAssets{
 		kinematicsJSON:     fr5KinematicsJSON,
 		meshVisualDir:      "arm/meshes/fr5/visual",
 		numCollisionMeshes: 7,
+		ratedJointSpeedDeg: [6]float64{180, 180, 180, 180, 180, 180},
 	},
 	ModelFR20: {
 		// The vendor's official fairino20_v6 SolidWorks export with real CAD
@@ -73,6 +78,7 @@ var modelRegistry = map[string]modelAssets{
 		kinematicsJSON:     fr20KinematicsJSON,
 		meshVisualDir:      "arm/meshes/fr20/visual",
 		numCollisionMeshes: 7,
+		ratedJointSpeedDeg: [6]float64{120, 120, 120, 180, 180, 180},
 	},
 }
 
