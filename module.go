@@ -58,6 +58,12 @@ type Config struct {
 
 	// 1 (most sensitive) to 10, for all joints (manual §5.4.4). nil leaves the controller's level alone.
 	CollisionLevel *int `json:"collision_level,omitempty"`
+
+	// Plays MoveThroughJointPositions as one time-optimal ServoJ trajectory instead of a MoveJ per waypoint.
+	SmoothJointPaths bool `json:"smooth_joint_paths,omitempty"`
+
+	// How far a smooth path may round a corner away from its waypoint.
+	PathToleranceDeltaDeg float64 `json:"path_tolerance_delta_deg,omitempty"`
 }
 
 func (cfg *Config) Validate(path string) ([]string, []string, error) {
@@ -85,6 +91,9 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 			return nil, nil, fmt.Errorf("%s: collision_level must be between 1 and 10, got %d", path, v)
 		}
 	}
+	if v := cfg.PathToleranceDeltaDeg; v < 0 || v > maxPathToleranceDeg {
+		return nil, nil, fmt.Errorf("%s: path_tolerance_delta_deg must be between 0 and %v, got %v", path, maxPathToleranceDeg, v)
+	}
 
 	var deps, optionalDeps []string
 	if cfg.Motion != "" {
@@ -111,6 +120,8 @@ type fairinoArm struct {
 	model referenceframe.Model
 
 	meshVisualDir string
+
+	ratedSpeedDeg [6]float64
 
 	motion motion.Service
 
@@ -236,6 +247,7 @@ func NewFairino(ctx context.Context, deps resource.Dependencies, name resource.N
 		host:          host,
 		model:         model,
 		meshVisualDir: assets.meshVisualDir,
+		ratedSpeedDeg: assets.ratedJointSpeedDeg,
 		motion:        motionSvc,
 		status:        acquireStatusClient(ctx, host, statusPort, logger),
 		cmd:           cmd,
@@ -801,6 +813,14 @@ func (s *fairinoArm) MoveToPosition(ctx context.Context, pose spatialmath.Pose, 
 func (s *fairinoArm) MoveThroughJointPositions(ctx context.Context, positions [][]referenceframe.Input, options *arm.MoveOptions, extra map[string]interface{}) error {
 	ctx, done := s.opMgr.New(ctx)
 	defer done()
+	if s.cfg.SmoothJointPaths {
+		points, err := s.smoothPath(ctx, positions)
+		if err == nil {
+			return s.followPath(ctx, points)
+		}
+		// Nothing has moved yet, so the MoveJs below are as safe as they were before smooth paths.
+		s.logger.CWarnw(ctx, "can't follow a smooth path; moving through the waypoints with MoveJ instead", "err", err)
+	}
 	for i, goal := range positions {
 		blendT := float64(blendTBlocking)
 		if s.cfg.BlendTimeMs > 0 && i < len(positions)-1 {

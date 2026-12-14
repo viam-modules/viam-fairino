@@ -33,6 +33,8 @@ type modelAssets struct {
 	kinematicsJSON     []byte
 	meshVisualDir      string
 	numCollisionMeshes int
+	// Each joint's rated top speed (°/s), from the vendor's spec listings.
+	ratedJointSpeedDeg [6]float64
 }
 
 var modelRegistry = map[string]modelAssets{
@@ -41,18 +43,22 @@ var modelRegistry = map[string]modelAssets{
 		kinematicsJSON:     fr5wmlKinematicsJSON,
 		meshVisualDir:      "arm/meshes/fr5wml/visual",
 		numCollisionMeshes: 7,
+		// The catalogue lists 150 and 180°/s for this model; the lower is assumed for J1-J3.
+		ratedJointSpeedDeg: [6]float64{150, 150, 150, 180, 180, 180},
 	},
 	ModelFR5: {
 		urdfRelPath:        "arm/fr5.urdf",
 		kinematicsJSON:     fr5KinematicsJSON,
 		meshVisualDir:      "arm/meshes/fr5/visual",
 		numCollisionMeshes: 7,
+		ratedJointSpeedDeg: [6]float64{180, 180, 180, 180, 180, 180},
 	},
 	ModelFR20: {
 		urdfRelPath:        "arm/fr20.urdf",
 		kinematicsJSON:     fr20KinematicsJSON,
 		meshVisualDir:      "arm/meshes/fr20/visual",
 		numCollisionMeshes: 7,
+		ratedJointSpeedDeg: [6]float64{120, 120, 120, 180, 180, 180},
 	},
 }
 

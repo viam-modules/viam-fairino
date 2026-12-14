@@ -80,6 +80,24 @@ your workcell, leave `blend_time_ms` at 0 for motion-service-driven moves,
 or otherwise account for the corner-cutting in how the plan's waypoints are
 spaced.
 
+## Smooth joint paths (`smooth_joint_paths`)
+
+With `smooth_joint_paths` set, a multi-waypoint move plays as one
+continuous trajectory instead of a `MoveJ` per waypoint. The module times
+a path from where the arm is through every waypoint with trajex's
+time-optimal path parameterization (TOTG), as the UR and Yaskawa drivers
+do, and streams it as `ServoJ` setpoints like
+`MoveThroughJointPositionsStreamed`. Each joint stays within
+`joint_speed_percent` of its rated speed and reaches that speed in 0.5 s.
+The path rounds each corner by at most `path_tolerance_delta_deg`
+(default 0.5°, the tolerance a `MoveJ` counts as arrived); raise it for
+faster corners at the cost of passing farther from each waypoint.
+`blend_time_ms` is ignored while this is on.
+
+If the arm is still moving or trajex can't time the path, the module logs a
+warning and falls back to a `MoveJ` per waypoint. Nothing has moved at that
+point.
+
 ## Models
 
 This module provides the following model(s):
@@ -107,6 +125,8 @@ This module provides the following model(s):
 | `mesh_decimation_ratios` | []float | no | Only used when `use_urdf` is true; per-collision-mesh decimation ratios (document order). |
 | `motion` | string | no | Name of the `motion.Service` `MoveToPosition` delegates to. Defaults to this robot's `"builtin"` motion service if available (optional dependency); naming one explicitly makes it a hard dependency instead. See the Cartesian motion section above. |
 | `blend_time_ms` | int | no | `MoveJ`'s non-blocking `blendT` field, 0-500. Default 0 (disabled): every waypoint decelerates to a full stop before the next, the original behavior. A nonzero value blends through every waypoint but the last in a multi-waypoint move (`MoveThroughJointPositions`, and therefore `GoToInputs`/`MoveToPosition` too, since both delegate to it) instead of stopping at each — see the blending caveat below. |
+| `smooth_joint_paths` | bool | no | Play multi-waypoint moves as one smooth `ServoJ` trajectory instead of a `MoveJ` per waypoint. Default false. See "Smooth joint paths" above. |
+| `path_tolerance_delta_deg` | float | no | How far a smooth path may round a corner away from its waypoint, 0-12°. Default 0.5. |
 | `collision_level` | int | no | Collision detection level for all six joints, 1-10, where 1 is the most sensitive. Set with `SetAnticollision()` (manual §5.4.4) when the arm is configured, and saved on the controller, so removing the attribute keeps the last level. Unset leaves the controller's level alone. The arm fails to configure if the controller rejects the level. |
 
 The controller's ports are fixed by firmware (status 8083, commands 8080) and
@@ -180,7 +200,7 @@ go run ./cmd/fairino-test -host <ip> gripper open|close|move <0-100>
 | `Status` | ✅ connection health + decoded controller state |
 | `DoCommand` | ✅ `{"command": "status"}`, `"enter_drag_mode"`, `"exit_drag_mode"`, `"rotate_around_edge"` (see below) |
 | `MoveToJointPositions` | ✅ single blocking `MoveJ` |
-| `MoveThroughJointPositions` | ✅ loops `MoveToJointPositions`' underlying mechanics per waypoint; blends through intermediate waypoints when `blend_time_ms` is set (see below) |
+| `MoveThroughJointPositions` | ✅ loops `MoveToJointPositions`' underlying mechanics per waypoint; blends through intermediate waypoints when `blend_time_ms` is set, or plays one smooth `ServoJ` trajectory when `smooth_joint_paths` is set (see below) |
 | `MoveToPosition` | ✅ via a `motion.Service` (see the "frame" config requirement above) — IK-solved, self-collision-checked joint trajectory, never a direct Cartesian command to the controller |
 | `GoToInputs` | ✅ delegates to `MoveThroughJointPositions` (this is what the motion service's plan executor actually calls) |
 | `Kinematics` / `Geometries` / `Get3DModels` | ✅ real kinematic model (see the mesh/mass-inertia accuracy caveat above) |

@@ -157,14 +157,15 @@ func newMotionTestArm(t *testing.T, f *fakeCommandPort, fr statusFrame, cfg Conf
 		t.Fatal(err)
 	}
 	return &fairinoArm{
-		name:         arm.Named("test"),
-		logger:       logger,
-		cfg:          &cfg,
-		model:        model,
-		status:       sc,
-		cmd:          cmd,
-		opMgr:        operation.NewSingleOperationManager(),
-		moveToPosOps: operation.NewSingleOperationManager(),
+		name:          arm.Named("test"),
+		logger:        logger,
+		cfg:           &cfg,
+		model:         model,
+		ratedSpeedDeg: modelRegistry[ModelFR20].ratedJointSpeedDeg,
+		status:        sc,
+		cmd:           cmd,
+		opMgr:         operation.NewSingleOperationManager(),
+		moveToPosOps:  operation.NewSingleOperationManager(),
 	}
 }
 

@@ -4,6 +4,7 @@ go 1.26.10
 
 require (
 	github.com/golang/geo v0.0.0-20230421003525-6adc56603217
+	github.com/viam-modules/trajex/go v0.102.1
 	go.viam.com/api v0.1.611
 	go.viam.com/rdk v1.18.0
 	go.viam.com/utils v0.17.1
