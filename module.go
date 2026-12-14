@@ -366,8 +366,17 @@ func (s *fairinoArm) DoCommand(ctx context.Context, cmd map[string]interface{}) 
 			axis = "x"
 		}
 		return s.rotateAroundEdge(ctx, axis, degrees, speed)
+	case "measure_command_latency":
+		count := defaultLatencyCount
+		if v, ok := floatFromCmd(cmd, "count"); ok {
+			count = int(v)
+		}
+		if count < 1 || count > maxLatencyCount {
+			return nil, fmt.Errorf("measure_command_latency: count must be between 1 and %d, got %d", maxLatencyCount, count)
+		}
+		return s.measureCommandLatency(ctx, count)
 	default:
-		return nil, fmt.Errorf("unknown command %q (supported: \"status\", \"enter_drag_mode\", \"exit_drag_mode\", \"rotate_around_edge\")", command)
+		return nil, fmt.Errorf("unknown command %q (supported: \"status\", \"enter_drag_mode\", \"exit_drag_mode\", \"rotate_around_edge\", \"measure_command_latency\")", command)
 	}
 }
 
