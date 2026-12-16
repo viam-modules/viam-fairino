@@ -4,6 +4,7 @@ package viamfairino
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -238,6 +239,32 @@ func (g *fairinoGripper) Grab(ctx context.Context, extra map[string]any) (bool, 
 		return false, err
 	}
 	return status.IsHoldingSomething, nil
+}
+
+func (g *fairinoGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return fmt.Errorf("percent_open must be between 0.0 and 1.0, got %v", percentOpen)
+	}
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
+	pos := g.grabPos + int(math.Round(percentOpen*float64(g.openPos-g.grabPos)))
+	return g.moveGripper(ctx, pos)
+}
+
+func (g *fairinoGripper) PercentOpen(ctx context.Context, extra map[string]any) (float64, error) {
+	fr, err := g.gripperFrame(ctx)
+	if err != nil {
+		return 0, err
+	}
+	span := float64(g.openPos - g.grabPos)
+	if span == 0 {
+		return 0, fmt.Errorf("open_position and grab_position are both %d; percent open is undefined", g.openPos)
+	}
+	return math.Min(1, math.Max(0, (float64(fr.GripperPosition)-float64(g.grabPos))/span)), nil
+}
+
+func (g *fairinoGripper) Properties(ctx context.Context, extra map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
 func (g *fairinoGripper) waitForGripperSettled(ctx context.Context, after time.Time) {
